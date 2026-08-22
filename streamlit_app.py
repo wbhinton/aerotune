@@ -19,6 +19,18 @@ import pidcts.core.telemetry
 importlib.reload(pidcts.core.telemetry)
 from pidcts.core.telemetry import calculate_fs, compute_throttle_spectrogram, compute_band_noise, compute_rpm_harmonics_and_notch
 
+import pidcts.core.spectral_analyzer
+importlib.reload(pidcts.core.spectral_analyzer)
+from pidcts.core.spectral_analyzer import get_gyro_dataset, render_matplotlib_psd_grid, run_aliasing_and_latency_diagnostics
+
+import pidcts.core.spectrogram_analyzer
+importlib.reload(pidcts.core.spectrogram_analyzer)
+from pidcts.core.spectrogram_analyzer import calculate_sdft_resolution, calculate_q_factor_at_3db, compute_spectrogram_100_bins
+
+import pidcts.core.mechanical_diagnostics
+importlib.reload(pidcts.core.mechanical_diagnostics)
+from pidcts.core.mechanical_diagnostics import run_mechanical_health_analysis
+
 import pidcts.core.filters
 importlib.reload(pidcts.core.filters)
 from pidcts.core.filters import PT1, PT2, Biquad, Notch, RPMNotch, YawLP, compute_stack_latency_summary, compute_stack_latency_summary_discrete
@@ -221,15 +233,16 @@ if global_ff_warning:
     )
 
 # Active layout tabs at the top of the page
-tab_time_spec, tab_step, tab_filter, tab_3d = st.tabs([
-    "Time & Spectral Analysis", 
+tab_time, tab_spectral, tab_step, tab_filter, tab_3d = st.tabs([
+    "Time Domain Analysis", 
+    "Spectral & Noise Analysis", 
     "Step Response & Tuning Safety", 
     "Filter Stack & Latency Summary",
     "3D Flight Topography"
 ])
 
-# ----------------- TAB 1: Time & Spectral Analysis -----------------
-with tab_time_spec:
+# ----------------- TAB 1: Time Domain Analysis -----------------
+with tab_time:
     for axis in [PIDAxis.ROLL, PIDAxis.PITCH, PIDAxis.YAW]:
         axis_str = axis.value
         axis_title = axis_str.capitalize()
@@ -265,9 +278,77 @@ with tab_time_spec:
                         fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[f_col], name="FF", line=dict(color="#2196f3")))
                     fig_pid.update_layout(template="plotly_dark", xaxis_title="Time (s)", yaxis_title="PID Sum", height=250)
                     st.plotly_chart(fig_pid, width='stretch', key=f"chart_pid_{axis_str}_{idx}")
+
+# ----------------- TAB 2: Spectral & Noise Analysis -----------------
+with tab_spectral:
+    # 1. Main Spectral Analyzer & Aliasing Check Panel
+    with st.expander("Main Spectral Analyzer & Aliasing Check", expanded=True):
+        st.subheader("Raw (gyroADC) vs. Filtered (gyroData) PSD Comparison")
+        
+        # Checkbox for zooming
+        zoom_sub_100hz = st.checkbox("Sub-100Hz Zoom (0-100Hz)", value=False, key="sub_100hz_zoom")
+        
+        # Load simulated or session-state active filter settings for Roll axis as reference
+        lpf1_type_ref = st.session_state.get("sim_lpf1_type_roll", "PT1")
+        lpf1_cut_ref = st.session_state.get("sim_lpf1_cut_roll", 150.0)
+        lpf2_type_ref = st.session_state.get("sim_lpf2_type_roll", "Biquad")
+        lpf2_cut_ref = st.session_state.get("sim_lpf2_cut_roll", 100.0)
+        
+        cols_specs_global = st.columns(len(selected_log_names))
+        for idx, log_name in enumerate(selected_log_names):
+            with cols_specs_global[idx]:
+                st.markdown(f"### {log_name}")
+                log_data = st.session_state["loaded_logs"][log_name]
+                log_headers = st.session_state["loaded_headers"].get(log_name, {})
+                
+                diff_t = np.diff(log_data["microseconds"])
+                median_dt = np.median(diff_t)
+                fs = calculate_fs(median_dt)
+                
+                # Perform Diagnostics first
+                diag_cols = st.columns([1, 1])
+                with diag_cols[0]:
+                    run_aliasing_and_latency_diagnostics(
+                        log_headers,
+                        static_notch_freq,
+                        lpf1_cut_ref, lpf2_cut_ref,
+                        lpf1_type_ref, lpf2_type_ref
+                    )
+                
+                # Generate dataset and plot
+                dataset = get_gyro_dataset(log_data, fs, lpf1_cut_ref, lpf2_cut_ref, lpf1_type_ref, lpf2_type_ref)
+                fig_psd = render_matplotlib_psd_grid(dataset, fs, zoom_sub_100hz)
+                st.pyplot(fig_psd)
+
+    # 2. Spectrograms & Motor Vibration collapsible axes below
+    for axis in [PIDAxis.ROLL, PIDAxis.PITCH, PIDAxis.YAW]:
+        axis_str = axis.value
+        axis_title = axis_str.capitalize()
+        is_expanded = axis != PIDAxis.YAW
+        
+        with st.expander(f"{axis_title} Axis Detail", expanded=is_expanded):
+            # Resolution Math & Max Freq selector
+            col_max_f, col_palette, col_trace_mode = st.columns(3)
+            with col_max_f:
+                max_freq_spec = st.slider("Max Spectrogram Frequency (Hz)", 100, 1000, 500, step=50, key=f"max_freq_spec_{axis_str}")
+            with col_palette:
+                heatmap_palette = st.selectbox(
+                    "Heatmap Palette", 
+                    ["Viridis", "Plasma", "Inferno", "Magma", "Cividis", "Hot", "Jet", "Rainbow"], 
+                    index=5, 
+                    key=f"colorscale_{axis_str}"
+                )
+            with col_trace_mode:
+                trace_contrast_mode = st.selectbox(
+                    "Trace Contrast Mode",
+                    ["Dark Traces", "Light Traces"],
+                    index=1,
+                    key=f"trace_mode_{axis_str}"
+                )
             
-            st.markdown("---")
-            st.subheader("Throttle vs. Frequency Gyro Spectrogram")
+            sdft_res = calculate_sdft_resolution(max_freq_spec)
+            st.markdown(f"**SDFT Bin Resolution:** `{sdft_res:.2f} Hz` (computed from {max_freq_spec}Hz max frequency)")
+            
             cols_spec = st.columns(len(selected_log_names))
             for idx, log_name in enumerate(selected_log_names):
                 with cols_spec[idx]:
@@ -287,44 +368,79 @@ with tab_time_spec:
                         throttle_vals = np.zeros_like(log_data[gyro_col])
                         
                     if len(log_data[gyro_col]) > 100:
-                        freqs, throttle_bins, psd_spec = compute_throttle_spectrogram(
-                            throttle_vals, log_data[gyro_col], fs=fs, num_bins=12, freq_max=500
+                        # 100 discrete throttle bins
+                        freqs, throttle_bins, psd_spec = compute_spectrogram_100_bins(
+                            throttle_vals, log_data[gyro_col], fs=fs, max_freq=max_freq_spec
                         )
-                        psd_db = 10 * np.log10(psd_spec + 1e-6)
+                        psd_db = 10 * np.log10(psd_spec + 1e-12)
+                        
+                        # Contrast slider
+                        z_contrast_max = st.slider("Spectrogram Contrast (dB Max)", -50, 50, 0, step=5, key=f"z_contrast_{axis_str}_{idx}")
                         
                         fig_spec = go.Figure(data=go.Heatmap(
                             z=psd_db, x=freqs, y=throttle_bins * 100,
-                            colorscale="Viridis"
+                            colorscale=heatmap_palette,
+                            zmin=z_contrast_max - 45,
+                            zmax=z_contrast_max
                         ))
+                        
+                        # Set high-contrast trace colors based on toggle
+                        if trace_contrast_mode == "Dark Traces":
+                            color_1x = "#000000"     # Black
+                            color_2x = "#0d47a1"     # Dark Blue
+                            color_3x = "#b71c1c"     # Dark Red
+                            color_notch = "#1b5e20"  # Dark Green
+                        else:
+                            color_1x = "#ffffff"     # White
+                            color_2x = "#ffeb3b"     # Neon Yellow
+                            color_3x = "#ff1744"     # Neon Red
+                            color_notch = "#00e676"  # Neon Green
                         
                         # Real RPM harmonics and dynamic notch overlays
                         overlays = compute_rpm_harmonics_and_notch(log_data)
                         
                         fig_spec.add_trace(go.Scatter(
                             x=overlays["harmonic_1"], y=overlays["throttle_pct"],
-                            mode="lines", name="1x RPM Harmonic", line=dict(color="#ffffff", dash="dot")
+                            mode="lines", name="1x RPM Harmonic", line=dict(color=color_1x, dash="dot")
                         ))
                         fig_spec.add_trace(go.Scatter(
                             x=overlays["harmonic_2"], y=overlays["throttle_pct"],
-                            mode="lines", name="2x RPM Harmonic", line=dict(color="#ffeb3b", dash="dot")
+                            mode="lines", name="2x RPM Harmonic", line=dict(color=color_2x, dash="dash")
                         ))
                         fig_spec.add_trace(go.Scatter(
                             x=overlays["harmonic_3"], y=overlays["throttle_pct"],
-                            mode="lines", name="3x RPM Harmonic", line=dict(color="#f44336", dash="dot")
+                            mode="lines", name="3x RPM Harmonic", line=dict(color=color_3x, dash="dashdot")
                         ))
                         fig_spec.add_trace(go.Scatter(
                             x=overlays["dynamic_notch"], y=overlays["throttle_pct"],
-                            mode="lines", name="Dynamic Notch Filter", line=dict(color="#00e676", width=2)
+                            mode="lines", name="Dynamic Notch Filter", line=dict(color=color_notch, width=2.5, dash="solid")
                         ))
                         
                         fig_spec.update_layout(
                             template="plotly_dark", 
                             xaxis_title="Frequency (Hz)", 
                             yaxis_title="Throttle (%)", 
-                            height=380,
-                            xaxis_range=[10, 500]
+                            width=1200,
+                            height=1200,
+                            xaxis_range=[10, max_freq_spec],
+                            legend=dict(
+                                orientation="h",
+                                yanchor="bottom",
+                                y=1.02,
+                                xanchor="center",
+                                x=0.5
+                            )
                         )
-                        st.plotly_chart(fig_spec, width='stretch', key=f"chart_spec_{axis_str}_{idx}")
+                        st.plotly_chart(fig_spec, use_container_width=True, key=f"chart_spec_{axis_str}_{idx}")
+                        
+                        # Q-Factor Calculation
+                        # Average PSD across all throttle bins to find dominant resonance peak
+                        avg_psd = np.mean(psd_spec, axis=0)
+                        fc, q_val, bw = calculate_q_factor_at_3db(freqs, avg_psd)
+                        q_scaled = q_val * 100.0
+                        
+                        st.markdown("**Resonance Peak Q-Factor Diagnostics**")
+                        st.write(f"**Resonance Center ($f_c$):** `{fc:.1f} Hz` | **-3dB Bandwidth (BW):** `{bw:.1f} Hz` | **Betaflight Q-Factor (100x):** `{q_scaled:.0f}`")
                     else:
                         st.info("Insufficient data to compute spectrogram.")
 
@@ -347,34 +463,18 @@ with tab_time_spec:
                         log_data["motor_3"]
                     ])
                     
-                    motor_noise = compute_band_noise(motor_signals, fs)
-                    
-                    noise_records = []
-                    for motor_idx in range(4):
-                        for band, db_val in motor_noise["channels"][motor_idx].items():
-                            noise_records.append({
-                                "Motor": f"Motor {motor_idx + 1}",
-                                "Band": band.replace("_", " ").capitalize(),
-                                "Noise (dB)": db_val
-                            })
-                    df_noise = pd.DataFrame(noise_records)
-                    
-                    fig_noise = px.bar(
-                        df_noise, x="Motor", y="Noise (dB)", color="Band",
-                        barmode="group", title=f"Motor Noise Level - {log_name}",
-                        template="plotly_dark", height=320
-                    )
-                    st.plotly_chart(fig_noise, width='stretch', key=f"motor_noise_{axis_str}_{idx}")
-                    
-                    spread_db = motor_noise["spread_db"]
-                    worst_motor = motor_noise["worst_channel"] + 1
-                    best_motor = motor_noise["best_channel"] + 1
-                    
-                    st.write(f"**Vibration Spread**: `{spread_db:.1f} dB` (Quiet: Motor {best_motor}, Noisy: Motor {worst_motor})")
-                    if spread_db > 3.0:
-                        st.warning(f"Motor {worst_motor} shows anomalous mechanical vibration! Check props and bearings.")
+                    throttle_col = "throttle"
+                    if throttle_col in log_data and len(log_data[throttle_col]) > 0:
+                        throttle_vals = log_data[throttle_col]
                     else:
-                        st.success("Motor mechanical health is good (symmetrical vibration).")
+                        throttle_vals = np.zeros_like(log_data["motor_0"])
+                        
+                    run_mechanical_health_analysis(
+                        motor_signals,
+                        throttle_vals,
+                        fs,
+                        key_suffix=f"{axis_str}_{idx}"
+                    )
 
 # ----------------- TAB 2: Step Response & Tuning Safety -----------------
 with tab_step:

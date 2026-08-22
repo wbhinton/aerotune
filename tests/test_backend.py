@@ -197,6 +197,51 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         self.assertEqual(len(res["throttle_pct"]), 100)
         self.assertEqual(len(res["harmonic_1"]), 100)
         self.assertEqual(len(res["dynamic_notch"]), 100)
+    def test_spectral_analyzer(self):
+        from pidcts.core.spectral_analyzer import get_gyro_dataset, render_matplotlib_psd_grid
+        log_data = {
+            "gyro_roll": np.random.normal(0, 1.0, 1000),
+            "gyro_pitch": np.random.normal(0, 1.0, 1000),
+            "gyro_yaw": np.random.normal(0, 1.0, 1000),
+            "microseconds": np.arange(1000) * 500
+        }
+        dataset = get_gyro_dataset(log_data, 2000, 150.0, 100.0)
+        self.assertEqual(len(dataset.gyroADC.roll), 1000)
+        self.assertEqual(len(dataset.gyroData.roll), 1000)
+        
+        fig = render_matplotlib_psd_grid(dataset, 2000, zoom_sub_100hz=False)
+        self.assertIsNotNone(fig)
+
+    def test_spectrogram_analyzer(self):
+        from pidcts.core.spectrogram_analyzer import calculate_sdft_resolution, calculate_q_factor_at_3db, compute_spectrogram_100_bins
+        res = calculate_sdft_resolution(500.0)
+        self.assertAlmostEqual(res, 13.88888888888889)
+        
+        freqs = np.linspace(10, 500, 100)
+        # Gaussian peak at 200Hz
+        psd = np.exp(-((freqs - 200.0) / 10.0)**2)
+        fc, q, bw = calculate_q_factor_at_3db(freqs, psd)
+        self.assertAlmostEqual(fc, 200.0, delta=10.0)
+        self.assertTrue(q > 0)
+        
+        # Test 100-bin spectrogram
+        throttle = np.linspace(0.0, 1.0, 1000)
+        gyro = np.random.normal(0, 1.0, 1000)
+        f_bins, t_bins, psd_matrix = compute_spectrogram_100_bins(throttle, gyro, 2000.0, 500.0)
+        self.assertEqual(len(t_bins), 100)
+        self.assertEqual(psd_matrix.shape, (100, len(f_bins)))
+
+    def test_mechanical_diagnostics(self):
+        from pidcts.core.mechanical_diagnostics import run_mechanical_health_analysis
+        from unittest.mock import patch
+        motor_signals = np.random.normal(0, 1.0, (4, 1000))
+        throttle = np.linspace(0, 1.0, 1000)
+        with patch('streamlit.markdown'), \
+             patch('streamlit.error'), \
+             patch('streamlit.success'), \
+             patch('streamlit.warning'), \
+             patch('streamlit.plotly_chart'):
+            run_mechanical_health_analysis(motor_signals, throttle, 2000.0, "test_key")
 
 if __name__ == "__main__":
     unittest.main()

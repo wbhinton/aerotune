@@ -208,10 +208,10 @@ class BlackboxDB:
                 select_parts.append(f'"{vbat_col}" AS battery_voltage' if vbat_col else "22.2 AS battery_voltage")
                 select_parts.append(f'"{throttle_col}" AS throttle' if throttle_col else "0.0 AS throttle")
                 
-                # Dynamically include any motorRpm, erpm, rpm, or debug columns
+                # Dynamically include any motorRpm, erpm, rpm, debug, gyroADC, or gyroData columns
                 for col in db_cols:
                     col_lower = col.lower()
-                    if any(x in col_lower for x in ["rpm", "erpm", "debug"]) and col not in [vbat_col, throttle_col]:
+                    if any(x in col_lower for x in ["rpm", "erpm", "debug", "gyroadc", "gyrodata"]) and col not in [vbat_col, throttle_col]:
                         select_parts.append(f'"{col}" AS "{col}"')
                 
                 query = f"SELECT {', '.join(select_parts)} FROM log_data ORDER BY id ASC"
