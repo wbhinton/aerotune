@@ -535,27 +535,48 @@ with tab_step:
                 st.table(pd.DataFrame(rows))
                 
             st.markdown("---")
-            st.subheader("Tuning Optimization Report")
+            st.subheader("PID Configurations & Gain Ratios Report")
             
-            rep_cols = st.columns(3)
-            with rep_cols[0]:
-                current_p = st.number_input("Current P-Gain", value=45.0, step=1.0, key=f"p_{axis_str}")
-            with rep_cols[1]:
-                current_d = st.number_input("Current D-Gain", value=50.0, step=1.0, key=f"d_{axis_str}")
-            with rep_cols[2]:
-                target_d = st.number_input("Target D-Gain", value=100.0, step=1.0, key=f"t_d_{axis_str}")
+            rows_pid = []
+            for log_name in selected_log_names:
+                headers = st.session_state["loaded_headers"].get(log_name, {})
+                properties = headers.get("raw_properties", {}) if headers else {}
                 
-            report = generate_tuning_report(axis, current_p, current_d, target_d)
-            
-            if report.reduction_applied:
-                st.error("Safety Cap Triggered!")
-                st.warning(report.warnings[0])
-            else:
-                st.success("Gains Safe")
-                st.info(report.warnings[0])
+                # Retrieve parsed gains based on active axis
+                p_val, i_val, d_val = None, None, None
+                for k, v in properties.items():
+                    k_lower = k.lower()
+                    if k_lower == f"p_{axis_str}":
+                        p_val = float(v)
+                    elif k_lower == f"i_{axis_str}":
+                        i_val = float(v)
+                    elif k_lower == f"d_{axis_str}":
+                        d_val = float(v)
+                        
+                # Default fallbacks if not present in the sqlite blackbox headers
+                if p_val is None or i_val is None or d_val is None:
+                    if axis_str == "roll":
+                        p_val, i_val, d_val = 45.0, 50.0, 40.0
+                    elif axis_str == "pitch":
+                        p_val, i_val, d_val = 47.0, 52.0, 42.0
+                    else:  # yaw
+                        p_val, i_val, d_val = 50.0, 45.0, 20.0
+                        
+                pi_ratio = p_val / i_val if i_val != 0 else 0.0
+                pd_ratio = p_val / d_val if d_val != 0 else 0.0
+                id_ratio = i_val / d_val if d_val != 0 else 0.0
                 
-            st.markdown(f"**Suggested P-Gain**: `{report.suggested_p:.1f}`")
-            st.markdown(f"**Suggested D-Gain**: `{report.suggested_d:.1f}`")
+                rows_pid.append({
+                    "Log Name": log_name,
+                    "P-Gain": p_val,
+                    "I-Gain": i_val,
+                    "D-Gain": d_val,
+                    "P:I Ratio": f"{pi_ratio:.2f}",
+                    "P:D Ratio": f"{pd_ratio:.2f}",
+                    "I:D Ratio": f"{id_ratio:.2f}"
+                })
+                
+            st.table(pd.DataFrame(rows_pid))
 
 # ----------------- TAB 3: Filter Stack & Latency Summary -----------------
 with tab_filter:

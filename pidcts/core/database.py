@@ -103,7 +103,8 @@ class BlackboxDB:
                         "firmware": fw,
                         "logging_rate": logging_rate,
                         "hardware": hardware,
-                        "gyro_rate": logging_rate
+                        "gyro_rate": logging_rate,
+                        "raw_properties": properties
                     }
                 return None
             else:
@@ -114,7 +115,8 @@ class BlackboxDB:
                         "firmware": row[0],
                         "logging_rate": row[1],
                         "hardware": row[2],
-                        "gyro_rate": row[3]
+                        "gyro_rate": row[3],
+                        "raw_properties": {}
                     }
                 return None
 
