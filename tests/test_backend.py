@@ -158,5 +158,45 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
             if os.path.exists(db_path):
                 os.remove(db_path)
 
+    def test_compute_band_noise(self):
+        from pidcts.core.telemetry import compute_band_noise
+        signals = np.random.normal(0, 1.0, (4, 4000))
+        res = compute_band_noise(signals, self.fs)
+        self.assertIn("channels", res)
+        self.assertEqual(res["spread_db"], float(res["spread_db"]))
+        self.assertIn("propwash", res["channels"][0])
+
+    def test_discrete_filters_new(self):
+        from pidcts.core.filters import Biquad, PT2, compute_stack_latency_summary_discrete
+        pt1 = PT1(100)
+        pt2 = PT2(100)
+        bq = Biquad(100, 0.707)
+        freqs = np.array([50.0, 100.0, 150.0])
+        h1 = pt1.response_discrete(freqs, self.fs)
+        h2 = pt2.response_discrete(freqs, self.fs)
+        hbq = bq.response_discrete(freqs, self.fs)
+        self.assertEqual(len(h1), 3)
+        self.assertEqual(len(h2), 3)
+        self.assertEqual(len(hbq), 3)
+        
+        # Stack latency discrete
+        stack = [pt1, bq]
+        freqs_out, mag, delay, res_metrics = compute_stack_latency_summary_discrete(stack, self.fs, resonance_f=50.0)
+        self.assertEqual(len(freqs_out), 1000)
+        self.assertTrue(res_metrics["group_delay_ms"] > 0)
+
+    def test_compute_rpm_harmonics_and_notch(self):
+        from pidcts.core.telemetry import compute_rpm_harmonics_and_notch
+        data = {
+            "throttle": np.linspace(0, 1, 1000),
+            "motorRpm[0]": np.linspace(2000, 25000, 1000),
+            "motorRpm[1]": np.linspace(2000, 25000, 1000),
+            "debug[0]": np.linspace(150, 350, 1000)
+        }
+        res = compute_rpm_harmonics_and_notch(data, poles=14)
+        self.assertEqual(len(res["throttle_pct"]), 100)
+        self.assertEqual(len(res["harmonic_1"]), 100)
+        self.assertEqual(len(res["dynamic_notch"]), 100)
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,9 @@
 # pixi environments
 .pixi/*
 !.pixi/config.toml
+
+# SQLite databases
+*.db
+parsed_*.db
+blackbox_all.db
+real_blackbox.db

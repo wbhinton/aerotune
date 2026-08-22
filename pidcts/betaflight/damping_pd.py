@@ -15,28 +15,40 @@ def estimate_step_response_wiener(
     """
     Isolates vehicle step response from pilot setpoint inputs via Wiener Deconvolution.
     
+    Applies detrending and Hann window boundary tapering to prevent spectral leakage.
     Formula:
-    G(f) = H*(f) / (|H(f)|^2 + lambda), where lambda = 1 / SNR.
+    G(f) = U*(f) / (|U(f)|^2 + lambda), where lambda = 1 / SNR, and U is setpoint FFT.
     """
     n = len(setpoint)
     if n == 0 or len(gyro) != n:
         return np.zeros(100), np.arange(100) / fs
         
+    # Detrend signals by subtracting their respective means
+    setpoint_detrend = setpoint - np.mean(setpoint)
+    gyro_detrend = gyro - np.mean(gyro)
+    
+    # Apply a periodic Hann window to smoothly taper edge transitions to zero
+    hann_window = np.hanning(n)
+    setpoint_tapered = setpoint_detrend * hann_window
+    gyro_tapered = gyro_detrend * hann_window
+    
     snr_linear = 10.0 ** (snr_ratio / 10.0)
     reg_param = 1.0 / snr_linear
     
-    X = fft(setpoint)
-    Y = fft(gyro)
+    # Calculate FFTs of tapered signals
+    U = fft(setpoint_tapered)
+    Y = fft(gyro_tapered)
     
-    X_max_power = np.max(np.abs(X) ** 2)
-    reg_val = reg_param * X_max_power
+    U_max_power = np.max(np.abs(U) ** 2)
+    reg_val = reg_param * U_max_power
     
-    G = np.conj(X) / (np.abs(X) ** 2 + reg_val)
+    # G(f) = conj(U) / (|U|^2 + lambda)
+    G = np.conj(U) / (np.abs(U) ** 2 + reg_val)
     H = Y * G
     
     impulse_response = np.real(ifft(H))
     
-    # Taper the impulse response to 0 between 80ms and 120ms to prevent low-frequency integration drift
+    # Taper the impulse response to 0 between 150ms and 200ms to prevent low-frequency integration drift
     window_samples = int(0.3 * fs)
     impulse_response = impulse_response[:window_samples]
     
@@ -67,35 +79,45 @@ def estimate_step_response_wiener(
 
 def compute_metrics(step_response: np.ndarray, t_response_ms: np.ndarray) -> TimeDomainMetrics:
     """
-    Computes rise-time (10-90%), settling time (5%), and overshoot.
+    Computes rise-time (absolute time to reach 90%), settling time (5% band), and overshoot.
+    
+    Uses robust vectorized checks and safeguarding to prevent indices out-of-bounds crashes
+    and handle severely degraded control loops.
     """
-    # 10% and 90% crossings
-    idx_10 = np.where(step_response >= 0.1)[0]
-    idx_90 = np.where(step_response >= 0.9)[0]
-    
-    t_10 = t_response_ms[idx_10[0]] if len(idx_10) > 0 else None
-    t_90 = t_response_ms[idx_90[0]] if len(idx_90) > 0 else None
-    
-    rise_time = t_90
-    
-    # 5% settling time (remains within [0.95, 1.05] range)
-    outside_5 = np.where((step_response < 0.95) | (step_response > 1.05))[0]
-    if len(outside_5) > 0:
-        last_outside_idx = outside_5[-1]
-        # Settling time is the next sample after the last time it left the 5% band
-        if last_outside_idx < len(t_response_ms) - 1:
-            settling_time = t_response_ms[last_outside_idx + 1]
-        else:
-            settling_time = None
+    # 1. Settling Time Calculation (5% Band)
+    # Find all indices where the step response absolute deviation from target (1.0) is > 0.05
+    out_of_bounds = np.where(np.abs(step_response - 1.0) > 0.05)[0]
+    if len(out_of_bounds) == 0:
+        settling_time = 0.0
     else:
-        settling_time = t_response_ms[0]
+        settling_sample = out_of_bounds[-1] + 1
+        if settling_sample >= len(step_response):
+            settling_time = None
+        else:
+            settling_time = t_response_ms[settling_sample]
+            
+    # 2. Rise Time Calculation with Explicit Safeguards
+    idx_10 = np.where(step_response >= 0.10)[0]
+    idx_90 = np.where(step_response >= 0.90)[0]
+    
+    if len(idx_10) == 0 or len(idx_90) == 0:
+        rise_time = None
+        # Handle "Insufficient Control Authority" by setting rise_time to None
+    else:
+        # FPV Standard rise time: absolute time to reach 90%
+        rise_time = t_response_ms[idx_90[0]]
         
-    # Overshoot
+    # 3. Overshoot Calculation with Safeguards
     peak_idx = np.argmax(step_response)
     peak_val = step_response[peak_idx]
-    overshoot = max(0.0, (peak_val - 1.0) * 100.0)
     peak_time = t_response_ms[peak_idx]
     
+    overshoot = max(0.0, (peak_val - 1.0) * 100.0)
+    
+    # Clamp overshoot to 0% if peak occurs after settling or peak is below target
+    if (settling_time is not None and peak_time > settling_time) or peak_val < 1.0:
+        overshoot = 0.0
+        
     return TimeDomainMetrics(
         rise_time_ms=rise_time,
         settling_time_ms=settling_time,
