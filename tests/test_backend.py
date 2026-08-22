@@ -37,16 +37,126 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         self.assertTrue(metrics.overshoot_pct >= 0.0)
 
     def test_tuning_report_safety(self):
-        # Test safe D-term
-        rep_safe = generate_tuning_report(PIDAxis.PITCH, 45.0, 50.0, 150.0)
+        # Test safe D-term (gain increase <= 6dB, e.g. 50 -> 80)
+        rep_safe = generate_tuning_report(PIDAxis.PITCH, 45.0, 50.0, 80.0)
         self.assertFalse(rep_safe.reduction_applied)
-        self.assertEqual(rep_safe.suggested_d, 150.0)
+        self.assertEqual(rep_safe.suggested_d, 80.0)
 
-        # Test safety cap active (>250)
-        rep_cap = generate_tuning_report(PIDAxis.PITCH, 45.0, 50.0, 280.0)
+        # Test safety cap active (gain increase > 6dB, e.g. 50 -> 150)
+        rep_cap = generate_tuning_report(PIDAxis.PITCH, 45.0, 50.0, 150.0)
         self.assertTrue(rep_cap.reduction_applied)
-        self.assertEqual(rep_cap.suggested_d, 50.0) # caps at current
+        self.assertEqual(rep_cap.suggested_d, 100.0) # caps at +6dB (2.0 * current_d)
         self.assertEqual(rep_cap.suggested_p, 38.0) # 45 * 0.85 = 38.25 -> rounded to 38
+
+    def test_database_log_data_mapping(self):
+        import tempfile
+        import json
+        import sqlite3
+        from pidcts.core.database import BlackboxDB
+        import os
+
+        # Create a temporary database
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            db_path = tmp.name
+            
+        try:
+            # Connect to create tables
+            conn = sqlite3.connect(db_path)
+            cursor = conn.cursor()
+            
+            # Create Rust headers table format
+            cursor.execute("""
+                CREATE TABLE headers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_name TEXT,
+                    segment_index INTEGER,
+                    raw_headers_json TEXT
+                )
+            """)
+            
+            # Create Rust log_data table format
+            cursor.execute("""
+                CREATE TABLE log_data (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    segment_id INTEGER,
+                    frame_type TEXT,
+                    time INTEGER,
+                    "gyroADC[0]" INTEGER,
+                    "gyroADC[1]" INTEGER,
+                    "gyroADC[2]" INTEGER,
+                    "rcCommand[0]" INTEGER,
+                    "rcCommand[1]" INTEGER,
+                    "rcCommand[2]" INTEGER,
+                    "rcCommand[3]" INTEGER,
+                    "axisP[0]" INTEGER,
+                    "axisD[0]" INTEGER,
+                    "axisI[0]" INTEGER,
+                    "axisF[0]" INTEGER,
+                    "motor[0]" INTEGER,
+                    "motor[1]" INTEGER,
+                    "motor[2]" INTEGER,
+                    "motor[3]" INTEGER,
+                    vbat INTEGER
+                )
+            """)
+            
+            # Insert a mock header
+            raw_headers = {
+                "Firmware revision": "Betaflight 4.5.0",
+                "looptime": "125",
+                "boardIdentifier": "TEST_FC_BOARD"
+            }
+            cursor.execute(
+                "INSERT INTO headers (file_name, segment_index, raw_headers_json) VALUES (?, ?, ?)",
+                ("flight_log.bbl", 0, json.dumps(raw_headers))
+            )
+            
+            # Insert some mock log frames (simulate [1000, 2000] throttle and motors)
+            cursor.execute("""
+                INSERT INTO log_data (
+                    segment_id, frame_type, time,
+                    "gyroADC[0]", "gyroADC[1]", "gyroADC[2]",
+                    "rcCommand[0]", "rcCommand[1]", "rcCommand[2]", "rcCommand[3]",
+                    "axisP[0]", "axisD[0]", "axisI[0]", "axisF[0]",
+                    "motor[0]", "motor[1]", "motor[2]", "motor[3]",
+                    vbat
+                ) VALUES (1, 'I', 1000, 10, 20, 30, 100, 200, 300, 1500, 5, 2, 1, 0, 1200, 1300, 1400, 1500, 160)
+            """)
+            conn.commit()
+            conn.close()
+            
+            # Initialize BlackboxDB on the temp db
+            db = BlackboxDB(db_path)
+            
+            # Get headers and verify
+            hdrs = db.get_headers()
+            self.assertIsNotNone(hdrs)
+            self.assertEqual(hdrs["firmware"], "Betaflight 4.5.0")
+            self.assertEqual(hdrs["logging_rate"], 8000)
+            self.assertEqual(hdrs["hardware"], "TEST_FC_BOARD")
+            
+            # Get telemetry arrays and verify
+            arrays = db.get_telemetry_arrays()
+            self.assertIsNotNone(arrays)
+            self.assertEqual(arrays["microseconds"][0], 1000)
+            self.assertEqual(arrays["gyro_roll"][0], 10)
+            self.assertEqual(arrays["gyro_pitch"][0], 20)
+            self.assertEqual(arrays["gyro_yaw"][0], 30)
+            self.assertEqual(arrays["setpoint_roll"][0], 100)
+            self.assertEqual(arrays["setpoint_pitch"][0], 200)
+            self.assertEqual(arrays["setpoint_yaw"][0], 300)
+            
+            # Verify normalization of motor/throttle from [1000, 2000] to [0.0, 1.0]
+            self.assertAlmostEqual(arrays["throttle"][0], 0.5)
+            self.assertAlmostEqual(arrays["motor_0"][0], 0.2)
+            self.assertAlmostEqual(arrays["motor_3"][0], 0.5)
+            
+            # Verify normalization of battery voltage (160 -> 16.0)
+            self.assertAlmostEqual(arrays["battery_voltage"][0], 1.6)
+            
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
 
 if __name__ == "__main__":
     unittest.main()

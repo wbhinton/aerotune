@@ -5,8 +5,15 @@ import plotly.graph_objects as go
 import plotly.express as px
 import os
 
+import importlib
+import pidcts.core.database
+importlib.reload(pidcts.core.database)
 from pidcts.core.database import BlackboxDB
+
 from pidcts.core.models import PIDAxis
+
+import pidcts.betaflight.damping_pd
+importlib.reload(pidcts.betaflight.damping_pd)
 from pidcts.betaflight.damping_pd import estimate_step_response_wiener, compute_metrics, generate_tuning_report
 from pidcts.core.telemetry import calculate_fs, compute_throttle_spectrogram
 from pidcts.core.filters import PT1, PT2, Biquad, Notch, RPMNotch, YawLP, compute_stack_latency_summary
@@ -27,7 +34,7 @@ if "db_path" not in st.session_state:
 # If DB doesn't exist, let's generate it
 if not os.path.exists(st.session_state["db_path"]):
     st.info("Generating simulated flight database...")
-    from numpid.simulate import generate_telemetry_log
+    from pidcts.core.simulate import generate_telemetry_log
     generate_telemetry_log(st.session_state["db_path"])
 
 if "db_instance" not in st.session_state:
@@ -41,6 +48,76 @@ headers = st.session_state["db_instance"].get_headers()
 
 # Sidebar
 st.sidebar.header("⚙️ Configuration")
+
+# File upload
+st.sidebar.subheader("📂 Load Flight Log")
+uploaded_file = st.sidebar.file_uploader("Upload raw BBL / TXT flight log", type=["bbl", "txt"])
+
+if uploaded_file is not None:
+    if st.sidebar.button("Parse and Load Log"):
+        with st.sidebar.status("Parsing log file...", expanded=True) as status:
+            import tempfile
+            import subprocess
+            import sys
+            
+            with tempfile.NamedTemporaryFile(suffix=".bbl", delete=False) as tmp:
+                tmp.write(uploaded_file.getbuffer())
+                tmp_path = tmp.name
+                
+            try:
+                base_dir = os.path.dirname(os.path.abspath(__file__))
+                parser_dir = os.path.join(base_dir, "blackbox-parser")
+                binary_name = "blackbox-parser"
+                if sys.platform.startswith("win"):
+                    binary_name += ".exe"
+                parser_bin = os.path.join(parser_dir, "target", "release", binary_name)
+                
+                if not os.path.exists(parser_bin):
+                    status.write("Rust parser binary not found. Triggering compilation...")
+                    subprocess.run(["cargo", "build", "--release"], cwd=parser_dir, check=True)
+                    status.write("Rust parser compiled successfully!")
+                
+                parsed_db_path = "real_blackbox.db"
+                
+                if os.path.exists(parsed_db_path):
+                    try:
+                        os.remove(parsed_db_path)
+                    except Exception:
+                        try:
+                            import sqlite3
+                            with sqlite3.connect(parsed_db_path) as conn:
+                                conn.execute("DROP TABLE IF EXISTS headers")
+                                conn.execute("DROP TABLE IF EXISTS log_data")
+                                conn.execute("DROP TABLE IF EXISTS telemetry")
+                                conn.commit()
+                        except Exception:
+                            pass
+
+                status.write(f"Parsing log file into {parsed_db_path}...")
+                result = subprocess.run(
+                    [parser_bin, "-i", tmp_path, "-o", parsed_db_path],
+                    capture_output=True,
+                    text=True
+                )
+                if result.returncode != 0:
+                    raise Exception(f"Parser binary failed with exit code {result.returncode}.\nError details: {result.stderr or result.stdout}")
+                
+                # Force reload of database connection and telemetry arrays
+                status.write("Reloading dashboard data...")
+                db_instance = BlackboxDB(parsed_db_path)
+                st.session_state["db_path"] = parsed_db_path
+                st.session_state["db_instance"] = db_instance
+                st.session_state["flight_data"] = db_instance.get_telemetry_arrays()
+                status.update(label="Log parsed and loaded successfully!", state="complete", expanded=False)
+                st.rerun()
+            except Exception as e:
+                status.update(label=f"Failed to parse log: {e}", state="error")
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
 axis_selection = st.sidebar.selectbox("Analysis Axis", [PIDAxis.ROLL, PIDAxis.PITCH, PIDAxis.YAW], index=1)
 snr_slider = st.sidebar.slider("Wiener Deconvolution SNR (dB)", 5, 50, 30)
 
@@ -85,6 +162,18 @@ i_col = f"pid_i_{axis_str}"
 d_col = f"pid_d_{axis_str}"
 f_col = f"pid_f_{axis_str}"
 
+# Check if feedforward is present on this axis
+has_ff = False
+if f_col in data and np.any(np.abs(data[f_col]) > 1e-3):
+    has_ff = True
+
+if has_ff:
+    st.warning(
+        "⚠️ **Feedforward (FF) detected in the log!** The presence of feedforward stick-command "
+        "shaping bypasses the feedback error loop. This open-loop contribution corrupts "
+        "Wiener deconvolution, invalidating the calculated step response, rise-time, and overshoot metrics."
+    )
+
 # Active layout tabs
 tab1, tab2, tab3, tab4 = st.tabs([
     "📈 Time & Spectral Analysis", 
@@ -105,7 +194,7 @@ with tab1:
         fig_td.add_trace(go.Scatter(x=t_sec, y=data[setpoint_col], name="Setpoint", line=dict(color="#00bcd4")))
         fig_td.add_trace(go.Scatter(x=t_sec, y=data[gyro_col], name="Gyro", line=dict(color="#ff9800")))
         fig_td.update_layout(template="plotly_dark", xaxis_title="Time (s)", yaxis_title="Rate (deg/s)", height=350)
-        st.plotly_chart(fig_td, use_container_width=True)
+        st.plotly_chart(fig_td, width='stretch')
         
         st.subheader("PID Output Contributions")
         fig_pid = go.Figure()
@@ -114,7 +203,7 @@ with tab1:
         fig_pid.add_trace(go.Scatter(x=t_sec, y=data[d_col], name="D", line=dict(color="#4caf50")))
         fig_pid.add_trace(go.Scatter(x=t_sec, y=data[f_col], name="FF", line=dict(color="#2196f3")))
         fig_pid.update_layout(template="plotly_dark", xaxis_title="Time (s)", yaxis_title="PID Sum", height=300)
-        st.plotly_chart(fig_pid, use_container_width=True)
+        st.plotly_chart(fig_pid, width='stretch')
         
     with col2:
         st.subheader("Throttle vs. Frequency Gyro Spectrogram")
@@ -145,7 +234,7 @@ with tab1:
             height=450,
             xaxis_range=[10, 500]
         )
-        st.plotly_chart(fig_spec, use_container_width=True)
+        st.plotly_chart(fig_spec, width='stretch')
 
 # ----------------- TAB 2: Step Response & Tuning Safety -----------------
 with tab2:
@@ -173,7 +262,7 @@ with tab2:
             yaxis_title="Normalized Response", 
             height=400
         )
-        st.plotly_chart(fig_step, use_container_width=True)
+        st.plotly_chart(fig_step, width='stretch')
         
     with col_step_right:
         st.markdown("### Performance Indicators")
@@ -232,7 +321,7 @@ with tab3:
             template="plotly_dark", xaxis_title="Frequency (Hz)", yaxis_title="Magnitude (dB)",
             xaxis_range=[10, 500], yaxis_range=[-30, 2], height=350
         )
-        st.plotly_chart(fig_filt_mag, use_container_width=True)
+        st.plotly_chart(fig_filt_mag, width='stretch')
         
     with col_filt_right:
         fig_filt_delay = go.Figure()
@@ -241,7 +330,7 @@ with tab3:
             template="plotly_dark", xaxis_title="Frequency (Hz)", yaxis_title="Group Delay (ms)",
             xaxis_range=[10, 500], yaxis_range=[0, 15], height=350
         )
-        st.plotly_chart(fig_filt_delay, use_container_width=True)
+        st.plotly_chart(fig_filt_delay, width='stretch')
         
     # Phase shift and Group Delay at resonance (230Hz)
     st.subheader("Filter Latency & Performance Summary")
@@ -297,4 +386,4 @@ with tab4:
         color_continuous_scale="RdBu", title="Stick Input vs Quad Response"
     )
     fig_3d.update_layout(template="plotly_dark", height=600)
-    st.plotly_chart(fig_3d, use_container_width=True)
+    st.plotly_chart(fig_3d, width='stretch')
