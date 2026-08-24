@@ -10,10 +10,12 @@ def calculate_fs(median_dT_micros: float) -> float:
     Computes sampling frequency from microsecond delta time.
     Raises warnings if F4 board rate mismatch indicates potential aliasing.
     """
-    if median_dT_micros <= 0.0:
+    if median_dT_micros is None or np.isnan(median_dT_micros) or median_dT_micros <= 0.0:
         return 2000.0
         
-    fs = 1e6 / median_dT_micros
+    fs = 1e6 / float(median_dT_micros)
+    if np.isnan(fs) or np.isinf(fs) or fs <= 0.0:
+        return 2000.0
     
     if abs(fs - 8000.0) < 500.0:
         logger.warning(
@@ -22,7 +24,7 @@ def calculate_fs(median_dT_micros: float) -> float:
         )
         print("WARNING: F4 Board rate mismatch detected! High risk of aliasing.")
         
-    return fs
+    return float(fs)
 
 def compute_throttle_spectrogram(
     throttle: np.ndarray, 

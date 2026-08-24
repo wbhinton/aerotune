@@ -75,7 +75,41 @@ class BlackboxDB:
             cols = [c[1] for c in cursor.fetchall()]
             return column_name in cols
 
-    def get_headers(self) -> Optional[Dict[str, Any]]:
+    def get_available_segments(self) -> list:
+        """
+        Returns a list of dicts for all available flight log runs/segments in this database.
+        [{'id': segment_id, 'segment_index': 0, 'label': 'Log 1/3 (Flight Run #1)'}, ...]
+        """
+        if not self._table_exists("headers"):
+            return []
+
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            if self._has_column("headers", "raw_headers_json"):
+                cursor.execute("SELECT id, segment_index, raw_headers_json FROM headers ORDER BY id ASC")
+                rows = cursor.fetchall()
+                segments = []
+                import json
+                for seg_id, seg_idx, raw_json in rows:
+                    craft_name = "Craft"
+                    try:
+                        props = json.loads(raw_json)
+                        craft_name = props.get("Craft name", props.get("craft_name", "Craft"))
+                    except Exception:
+                        pass
+                    segments.append({
+                        "id": seg_id,
+                        "segment_index": seg_idx,
+                        "craft_name": craft_name,
+                        "label": f"Log Run #{seg_idx + 1 if seg_idx is not None else seg_id} ({craft_name})"
+                    })
+                return segments
+            else:
+                cursor.execute("SELECT id, firmware FROM headers ORDER BY id ASC")
+                rows = cursor.fetchall()
+                return [{"id": r[0], "segment_index": 0, "craft_name": "Simulated", "label": "Simulated Flight"}]
+
+    def get_headers(self, segment_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         if not self._table_exists("headers"):
             return None
 
@@ -83,7 +117,10 @@ class BlackboxDB:
             cursor = conn.cursor()
             
             if self._has_column("headers", "raw_headers_json"):
-                cursor.execute("SELECT raw_headers_json FROM headers ORDER BY id DESC LIMIT 1")
+                if segment_id is not None:
+                    cursor.execute("SELECT raw_headers_json FROM headers WHERE id = ? LIMIT 1", (segment_id,))
+                else:
+                    cursor.execute("SELECT raw_headers_json FROM headers ORDER BY id ASC LIMIT 1")
                 row = cursor.fetchone()
                 if row:
                     import json
@@ -104,7 +141,8 @@ class BlackboxDB:
                         "logging_rate": logging_rate,
                         "hardware": hardware,
                         "gyro_rate": logging_rate,
-                        "raw_properties": properties
+                        "raw_properties": properties,
+                        "craft_name": properties.get("Craft name", properties.get("craft_name", "Unknown_Craft"))
                     }
                 return None
             else:
@@ -116,14 +154,16 @@ class BlackboxDB:
                         "logging_rate": row[1],
                         "hardware": row[2],
                         "gyro_rate": row[3],
-                        "raw_properties": {}
+                        "raw_properties": {},
+                        "craft_name": "Unknown_Craft"
                     }
                 return None
 
-    def get_telemetry_arrays(self) -> Dict[str, np.ndarray]:
+    def get_telemetry_arrays(self, segment_id: Optional[int] = None) -> Dict[str, np.ndarray]:
         """
         Retrieves telemetry records from SQLite and converts them into contiguous, 
         aligned NumPy ndarray memory blocks for vectorized digital signal processing.
+        Filters by segment_id if provided.
         """
         is_parsed_bbl = self._table_exists("headers") and self._has_column("headers", "raw_headers_json")
         
@@ -216,7 +256,10 @@ class BlackboxDB:
                     if any(x in col_lower for x in ["rpm", "erpm", "debug", "gyroadc", "gyrodata"]) and col not in [vbat_col, throttle_col]:
                         select_parts.append(f'"{col}" AS "{col}"')
                 
-                query = f"SELECT {', '.join(select_parts)} FROM log_data ORDER BY id ASC"
+                if segment_id is not None and "segment_id" in cols_set:
+                    query = f"SELECT {', '.join(select_parts)} FROM log_data WHERE segment_id = {int(segment_id)} ORDER BY id ASC"
+                else:
+                    query = f"SELECT {', '.join(select_parts)} FROM log_data ORDER BY id ASC"
                 df = pd.read_sql_query(query, conn)
                 
             result = {}
@@ -292,3 +335,172 @@ class BlackboxDB:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, rows)
             conn.commit()
+
+
+class BetaflightPresetParser:
+    """
+    Handles initialization of our dedicated, persistent community presets database.
+    Provides utility methods to parse and isolate individual numeric CLI 'set' parameters.
+    """
+    def __init__(self, db_path="presets_persistent.db"):
+        self.db_path = db_path
+        self._init_tables()
+
+    def _init_tables(self):
+        """Initializes tables inside our dedicated, persistent database cache."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        # Primary metadata table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS community_presets (
+                preset_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT,
+                author TEXT,
+                category TEXT,
+                firmware_version TEXT,
+                description TEXT,
+                file_path TEXT UNIQUE
+            )
+        ''')
+        
+        # Associated parameter settings table (only numeric settings)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS preset_settings (
+                preset_id INTEGER,
+                setting_name TEXT,
+                setting_value REAL,
+                PRIMARY KEY (preset_id, setting_name),
+                FOREIGN KEY (preset_id) REFERENCES community_presets(preset_id)
+            )
+        ''')
+        conn.commit()
+        conn.close()
+
+    @staticmethod
+    def parse_cli_parameters(cli_payload):
+        """
+        Parses raw CLI text payload. Extracts and returns a dictionary 
+        of only numeric 'set' parameter assignments.
+        """
+        import re
+        settings = {}
+        # Match 'set setting_name = setting_value'
+        set_re = re.compile(r'^\s*set\s+([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_,\-]+)')
+
+        for line in cli_payload.splitlines():
+            line_str = line.strip()
+            if line_str.startswith("set "):
+                match = set_re.match(line_str)
+                if match:
+                    name = match.group(1).strip()
+                    val_raw = match.group(2).strip()
+                    try:
+                        # Only preserve float representations (gains, frequencies, multipliers)
+                        settings[name] = float(val_raw)
+                    except ValueError:
+                        # Skip string profiles, arrays, or VTX channels
+                        pass
+        return settings
+
+
+class OnlinePresetScraper:
+    """
+    Surgically ingests Betaflight presets by parsing the pre-compiled
+    official 'index.json' and downloading only the relevant CLI files on-demand.
+    """
+    INDEX_URL = "https://raw.githubusercontent.com/betaflight/firmware-presets/master/index.json"
+    RAW_BASE_URL = "https://raw.githubusercontent.com/betaflight/firmware-presets/master/"
+
+    def __init__(self, db_path="presets_persistent.db"):
+        self.db_path = db_path
+        self.parser = BetaflightPresetParser(db_path=self.db_path)
+
+    def fetch_and_ingest_all_presets(self):
+        """
+        Fetches the pre-compiled index, filters for TUNE & FILTERS presets,
+        downloads their CLI payloads, and populates the persistent database.
+        """
+        import requests
+        print("Fetching official Betaflight Presets Index...")
+        response = requests.get(self.INDEX_URL)
+        if response.status_code != 200:
+            raise RuntimeError(f"Failed to fetch index.json: HTTP {response.status_code}")
+
+        index_data = response.json()
+        presets_list = index_data.get("presets", [])
+        print(f"Index loaded. Scanning {len(presets_list)} total community presets...")
+
+        # Step 1: Filter for TUNE and FILTERS categories
+        target_presets = [
+            p for p in presets_list 
+            if p.get("category") in ["TUNE", "FILTERS"]
+        ]
+        print(f"Filtered down to {len(target_presets)} target tuning and filtering presets.")
+
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        # Step 2: Surgically download CLI scripts and ingest
+        for idx, preset in enumerate(target_presets):
+            file_path = preset.get("fullPath") or preset.get("filePath")
+            if not file_path:
+                continue
+
+            raw_url = f"{self.RAW_BASE_URL}{file_path}"
+            title = preset.get("title") or "Unknown Preset"
+            author = preset.get("author") or "Unknown Author"
+            category = preset.get("category") or "TUNE"
+            
+            # Handle firmware_version if array or string
+            fw_val = preset.get("firmware_version") or preset.get("firmwareVersion") or "4.5"
+            if isinstance(fw_val, list):
+                fw_str = ", ".join(str(x) for x in fw_val)
+            else:
+                fw_str = str(fw_val)
+
+            # Handle description if array or string
+            desc_val = preset.get("description") or ""
+            if isinstance(desc_val, list):
+                desc_str = "\n".join(str(x) for x in desc_val)
+            else:
+                desc_str = str(desc_val)
+
+            print(f"[{idx+1}/{len(target_presets)}] Fetching raw script: {title}")
+            
+            try:
+                raw_response = requests.get(raw_url)
+                if raw_response.status_code != 200:
+                    print(f"⚠️ Warning: Failed to fetch CLI text for {title}")
+                    continue
+
+                cli_payload = raw_response.text
+
+                # Insert metadata directly from pre-parsed index.json
+                cursor.execute('''
+                    INSERT OR REPLACE INTO community_presets 
+                    (title, author, category, firmware_version, description, file_path)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                ''', (
+                    title,
+                    author,
+                    category,
+                    fw_str,
+                    desc_str,
+                    file_path
+                ))
+                preset_id = cursor.lastrowid
+
+                # Parse and save individual CLI parameters
+                settings = self.parser.parse_cli_parameters(cli_payload)
+                for name, val in settings.items():
+                    cursor.execute('''
+                        INSERT OR REPLACE INTO preset_settings (preset_id, setting_name, setting_value)
+                        VALUES (?, ?, ?)
+                    ''', (preset_id, name, val))
+            except Exception as e:
+                print(f"⚠️ Error ingesting {title}: {e}")
+
+        conn.commit()
+        conn.close()
+        print("Persistent Community Presets Database Synchronization Complete!")

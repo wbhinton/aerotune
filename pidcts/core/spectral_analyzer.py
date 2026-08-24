@@ -154,9 +154,14 @@ def render_matplotlib_psd_grid(
     signals_data = [dataset.gyroData.roll, dataset.gyroData.pitch, dataset.gyroData.yaw]
     
     # Welsh Segment setup
-    nperseg = min(len(signals_adc[0]), int(2.5 * fs))
-    if nperseg < 16:
+    if fs is None or np.isnan(fs) or fs <= 0:
+        fs = 2000.0
+    
+    n_samples = len(signals_adc[0]) if len(signals_adc) > 0 and len(signals_adc[0]) > 0 else 0
+    if n_samples < 16:
         nperseg = 16
+    else:
+        nperseg = min(n_samples, max(16, int(2.5 * fs)))
     
     for i, ax in enumerate(axes):
         ax.set_facecolor("#1f242d")
@@ -197,60 +202,99 @@ def run_aliasing_and_latency_diagnostics(
     lpf2_type: str = "PT2"
 ):
     """
-    Evaluates loop rate mismatches for aliasing warnings, checks for static notches,
+    Evaluates loop rate mismatches for aliasing warnings, checks for static vs dynamic notches,
     and estimates the latency penalty (theoretical phase shift at 100Hz).
     """
-    # 1. Aliasing Logic
-    gyro_sync_denom = int(headers.get("gyro_sync_denom", 1))
-    pid_process_denom = int(headers.get("pid_process_denom", 1))
+    props = headers.get("raw_properties", headers) if isinstance(headers, dict) else {}
     
-    # Assuming base 8kHz Gyro rate
-    gyro_rate = 8000.0 / gyro_sync_denom
-    pid_rate = gyro_rate / pid_process_denom
+    # 1. Aliasing Logic
+    gyro_sync_denom = int(props.get("gyro_sync_denom", headers.get("gyro_sync_denom", 1)))
+    pid_process_denom = int(props.get("pid_process_denom", headers.get("pid_process_denom", 1)))
+    
+    # Base Gyro rate from headers or default 8kHz
+    gyro_rate = 8000.0 / max(1, gyro_sync_denom)
+    pid_rate = gyro_rate / max(1, pid_process_denom)
     
     if gyro_rate != pid_rate:
-        st.info("LPF2 Antialiasing Status: REQUIRED.")
+        st.info("LPF2 Antialiasing Status: REQUIRED (Gyro / PID Loop mismatch).")
         
-    # 2. Static Notch Warning
+    # 2. Dynamic vs. Static Notch Filter Inspection
+    dyn_notch_count = 0
+    dyn_notch_q = 0.0
+    dyn_notch_min_hz = 0.0
     static_notch_active = False
-    for key in headers:
-        if "notch" in key.lower() and not "dyn" in key.lower():
-            try:
-                if float(headers[key]) > 0:
-                    static_notch_active = True
-            except:
-                pass
+    rpm_filter_active = False
+
+    for k, v in props.items():
+        k_clean = k.lower().replace("-", "_").strip()
+        try:
+            val_f = float(v)
+        except Exception:
+            val_f = 0.0
+
+        if "dyn_notch_count" in k_clean or "gyro_dyn_notch_count" in k_clean:
+            dyn_notch_count = int(val_f)
+        elif "dyn_notch_q" in k_clean or "gyro_dyn_notch_q" in k_clean:
+            dyn_notch_q = val_f
+        elif "dyn_notch_min_hz" in k_clean or "gyro_dyn_notch_min_hz" in k_clean:
+            dyn_notch_min_hz = val_f
+        elif "gyro_rpm_notch_harmonics" in k_clean or "dshot_rpm_telemetry" in k_clean:
+            if val_f > 0:
+                rpm_filter_active = True
+        elif ("gyro_soft_notch_hz" in k_clean or "gyro_notch1_hz" in k_clean or "gyro_notch2_hz" in k_clean or "static_notch" in k_clean):
+            if val_f > 0:
+                static_notch_active = True
+
+    # Check manual static notch argument
     if static_notch_freq > 0:
         static_notch_active = True
-        
+
+    # If dynamic notch count > 0 or dyn_notch_min_hz > 0, dynamic notch is active
+    dyn_notch_active = (dyn_notch_count > 0 or dyn_notch_min_hz > 0 or dyn_notch_q > 0)
+
+    if dyn_notch_active:
+        st.success(f"Dynamic Notch Active: `{dyn_notch_count if dyn_notch_count > 0 else 'Enabled'}` notches (Min: `{dyn_notch_min_hz:.0f}Hz`, Q: `{dyn_notch_q:.0f}`).")
+    if rpm_filter_active:
+        st.success("Bidirectional DSHOT RPM Filtering Active.")
     if static_notch_active:
-        st.warning("Brittle Filtering: Static Notches detected. Consider Dynamic Notch for better robustness.")
-        
+        st.warning("Brittle Filtering: Static Notches detected. Consider relying on Dynamic/RPM Notch.")
+    elif not dyn_notch_active and not rpm_filter_active:
+        st.info("No Notch Filters Detected.")
+
     # 3. Phase Delay Estimate (Theoretical phase shift at 100Hz)
     total_phase_rad = 0.0
     
     # LPF1 phase shift
-    if lpf1_type == "PT1":
-        total_phase_rad += -np.arctan(100.0 / lpf1_cut)
-    elif lpf1_type == "PT2":
-        total_phase_rad += -2.0 * np.arctan(100.0 / lpf1_cut)
-    else:
-        # Butterworth 2nd order phase response
-        b, a = signal.butter(2, lpf1_cut, analog=True)
-        w, h = signal.freqs(b, a, worN=[100.0 * 2.0 * np.pi])
-        total_phase_rad += np.angle(h[0])
+    if lpf1_cut > 0:
+        if lpf1_type == "PT1":
+            total_phase_rad += -np.arctan(100.0 / lpf1_cut)
+        elif lpf1_type == "PT2":
+            total_phase_rad += -2.0 * np.arctan(100.0 / lpf1_cut)
+        else:
+            # Butterworth 2nd order phase response
+            b, a = signal.butter(2, lpf1_cut, analog=True)
+            w, h = signal.freqs(b, a, worN=[100.0 * 2.0 * np.pi])
+            total_phase_rad += np.angle(h[0])
         
     # LPF2 phase shift
-    if lpf2_type == "PT1":
-        total_phase_rad += -np.arctan(100.0 / lpf2_cut)
-    elif lpf2_type == "PT2":
-        total_phase_rad += -2.0 * np.arctan(100.0 / lpf2_cut)
-    else:
-        # Butterworth 2nd order phase response
-        b, a = signal.butter(2, lpf2_cut, analog=True)
-        w, h = signal.freqs(b, a, worN=[100.0 * 2.0 * np.pi])
-        total_phase_rad += np.angle(h[0])
+    if lpf2_cut > 0:
+        if lpf2_type == "PT1":
+            total_phase_rad += -np.arctan(100.0 / lpf2_cut)
+        elif lpf2_type == "PT2":
+            total_phase_rad += -2.0 * np.arctan(100.0 / lpf2_cut)
+        else:
+            # Butterworth 2nd order phase response
+            b, a = signal.butter(2, lpf2_cut, analog=True)
+            w, h = signal.freqs(b, a, worN=[100.0 * 2.0 * np.pi])
+            total_phase_rad += np.angle(h[0])
         
     total_phase_deg = total_phase_rad * (180.0 / np.pi)
     
-    st.metric(label="Latency Penalty (at 100Hz)", value=f"{abs(total_phase_deg):.1f}°")
+    # Latency penalty in degrees and milliseconds equivalent at 100Hz: dt = (phase_deg / 360) * (1000 / 100)
+    delay_equiv_ms = (abs(total_phase_deg) / 360.0) * 10.0
+    st.metric(
+        label="Filter Phase Lag (at 100Hz)", 
+        value=f"{abs(total_phase_deg):.1f}°",
+        delta=f"{delay_equiv_ms:.2f} ms delay",
+        delta_color="inverse"
+    )

@@ -43,9 +43,9 @@ def generate_telemetry_log(db_path: str = "blackbox_all.db", duration_seconds: f
     true_gyro_yaw = lfilter(b_y, a_y, setpoint_yaw)
     
     gains = {
-        "pitch": {"P": 45.0, "I": 80.0, "D": 1.2, "F": 15.0},
-        "roll": {"P": 40.0, "I": 70.0, "D": 1.0, "F": 12.0},
-        "yaw": {"P": 60.0, "I": 90.0, "D": 0.0, "F": 5.0}
+        "pitch": {"P": 45.0, "I": 80.0, "D": 1.2, "F": 0.0},
+        "roll": {"P": 40.0, "I": 70.0, "D": 1.0, "F": 0.0},
+        "yaw": {"P": 60.0, "I": 90.0, "D": 0.0, "F": 0.0}
     }
     
     pid_p = {}
@@ -138,3 +138,5 @@ def generate_telemetry_log(db_path: str = "blackbox_all.db", duration_seconds: f
 def sqlite3_connect_clean(db_path):
     import sqlite3
     return sqlite3.connect(db_path)
+
+

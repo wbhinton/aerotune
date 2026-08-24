@@ -67,5 +67,16 @@ def run(port):
     except Exception as e:
         click.echo(f"Error launching Streamlit: {e}")
 
+@main.command(name="sync-presets")
+@click.option("--db", default="presets_persistent.db", help="Path to SQLite presets database.")
+def sync_presets(db):
+    """Synchronize community tune and filter presets from Betaflight GitHub repository."""
+    click.echo("Connecting to Betaflight Presets Repository...")
+    from pidcts.core.database import OnlinePresetScraper
+    scraper = OnlinePresetScraper(db_path=db)
+    scraper.fetch_and_ingest_all_presets()
+    click.echo(f"Synchronization complete! Presets stored in '{db}'.")
+
 if __name__ == "__main__":
     main()
+
