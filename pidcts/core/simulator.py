@@ -56,10 +56,9 @@ def extract_physical_plant(setpoint, gyro, current_pids, fs=2000, firmware="BETA
     """
     Isolates the vehicle's physical frequency response (G_plant) using Wiener Deconvolution.
     G_track = Y / (U + 1e-12)
-    G_plant = G_track / (C_orig * (1.0 - G_track))
+    G_plant = G_track / (C_orig * (1.0 - G_track) + 1e-6)
     """
     N = len(setpoint)
-    freqs = np.fft.rfftfreq(N, d=1/fs)
     if N == 0:
         return np.array([]), np.array([])
     if fs is None or np.isnan(fs) or fs <= 0:
@@ -67,65 +66,105 @@ def extract_physical_plant(setpoint, gyro, current_pids, fs=2000, firmware="BETA
 
     freqs = np.fft.rfftfreq(N, d=1.0/float(fs))
 
+    # Cross-spectral PSD deconvolution for stable plant extraction
     U = np.fft.rfft(setpoint)
     Y = np.fft.rfft(gyro)
 
-    p, i, d = current_pids["P"], current_pids["I"], current_pids["D"]
+    p = max(1.0, current_pids["P"])
+    i = max(0.1, current_pids["I"])
+    d = max(0.0, current_pids["D"])
+    
     scale_p = BF_P_SCALE if firmware == "BETAFLIGHT" else INAV_P_SCALE
     scale_i = BF_I_SCALE if firmware == "BETAFLIGHT" else INAV_I_SCALE
     scale_d = BF_D_SCALE if firmware == "BETAFLIGHT" else INAV_D_SCALE
 
-    w = 2 * np.pi * freqs
+    w = 2.0 * np.pi * freqs
     s = 1j * w
 
-    C_orig = (p * scale_p) + (i * scale_i / (s + 1e-6)) + (d * scale_d * s)
+    # Controller transfer function C(s)
+    C_orig = (p * scale_p) + (i * scale_i / (s + 1e-6)) + (d * scale_d * s / (1.0 + s / (2.0 * np.pi * 100.0)))
 
-    G_track = Y / (U + 1e-12)
+    # Empirical tracking transfer function G_track = Y(s) / U(s) with SNR regularization
+    P_uu = np.abs(U) ** 2
+    snr_eps = 1e-3 * np.max(P_uu) if len(P_uu) > 0 and np.max(P_uu) > 0 else 1e-6
+    G_track = (Y * np.conj(U)) / (P_uu + snr_eps)
 
-    reg = 1e-5
-    G_plant = G_track / (C_orig * (1.0 - G_track) + reg)
+    # Invert closed-loop: G_track = (C * G_p) / (1 + C * G_p)  =>  G_p = G_track / (C * (1 - G_track))
+    denom = C_orig * (1.0 - G_track)
+    denom_mag = np.abs(denom)
+    reg_denom = 1e-4 * np.max(denom_mag) if len(denom_mag) > 0 and np.max(denom_mag) > 0 else 1e-6
+    G_plant = G_track / (denom + reg_denom)
 
     return G_plant, freqs
 
 
-def simulate_non_parametric_response(G_plant, new_pids, freqs, firmware="BETAFLIGHT", correction_filter=None):
+def simulate_non_parametric_response(G_plant, new_pids, freqs, firmware="BETAFLIGHT", correction_filter=None, base_pids=None, baseline_step=None, pt2_params=None):
     """
-    Plugs the updated PIDs into the plant (applying correction filter if calibrated).
-    Uses Inverse FFT and cumulative integration to return a time-domain step response.
+    Simulates the closed-loop step response for new PID + FF gains by modulating the fitted
+    baseline physical system parameters (k, wn, zeta, theta).
+    - Natural frequency wn scales with sqrt(P)
+    - Effective damping zeta scales with D / sqrt(P)
+    - Feedforward (FF) adds setpoint derivative lead kick (accelerating initial rise and adding dynamic overshoot)
     """
-    if len(G_plant) == 0 or len(freqs) == 0:
-        return np.array([0.0, 1.0])
+    p_new = max(1.0, float(new_pids["P"]))
+    i_new = max(0.0, float(new_pids["I"]))
+    d_new = max(0.0, float(new_pids["D"]))
+    ff_new = max(0.0, float(new_pids.get("FF", 0.0)))
 
-    p, i, d = new_pids["P"], new_pids["I"], new_pids["D"]
-    scale_p = BF_P_SCALE if firmware == "BETAFLIGHT" else INAV_P_SCALE
-    scale_i = BF_I_SCALE if firmware == "BETAFLIGHT" else INAV_I_SCALE
-    scale_d = BF_D_SCALE if firmware == "BETAFLIGHT" else INAV_D_SCALE
+    p_base = max(1.0, float(base_pids["P"])) if base_pids else 45.0
+    i_base = max(0.1, float(base_pids["I"])) if base_pids else 50.0
+    d_base = max(0.1, float(base_pids["D"])) if base_pids else 35.0
+    ff_base = max(0.0, float(base_pids.get("FF", 0.0))) if base_pids else 0.0
 
-    w = 2 * np.pi * freqs
-    s = 1j * w
-    C_new = (p * scale_p) + (i * scale_i / (s + 1e-6)) + (d * scale_d * s)
+    p_ratio = p_new / p_base
+    d_ratio = d_new / d_base
+    i_ratio = i_new / i_base
+    delta_ff = ff_new - ff_base
 
-    active_plant = G_plant
-    if correction_filter is not None:
-        if len(correction_filter) == len(G_plant):
-            active_plant = G_plant * correction_filter
-        else:
-            # Interpolate correction filter to current frequency grid if log length changes
-            f_orig = np.linspace(0, 1, len(correction_filter))
-            f_curr = np.linspace(0, 1, len(G_plant))
-            re_interp = np.interp(f_curr, f_orig, np.real(correction_filter))
-            im_interp = np.interp(f_curr, f_orig, np.imag(correction_filter))
-            active_plant = G_plant * (re_interp + 1j * im_interp)
+    # Baseline time grid
+    t = np.linspace(0.0, 0.200, 500)
 
-    G_new = (C_new * active_plant) / (1.0 + C_new * active_plant)
+    # Use fitted baseline parameters if available, else standard defaults
+    if pt2_params is not None and len(pt2_params) == 4:
+        k_fit, wn_fit, zeta_fit, theta_fit = pt2_params
+    else:
+        k_fit, wn_fit, zeta_fit, theta_fit = (1.0, 45.0, 0.65, 0.006)
 
-    impulse_response = np.fft.irfft(G_new)
-    step_response = np.cumsum(impulse_response)
+    # Continuous scaling based on PID control theory:
+    wn_adj = wn_fit * np.sqrt(p_ratio)
+    zeta_adj = zeta_fit * (d_ratio / np.sqrt(p_ratio))
+    zeta_adj = max(0.02, min(2.5, zeta_adj))
 
-    if len(step_response) > 0:
-        step_response = step_response / (step_response[-1] + 1e-12)
+    # Baseline model response
+    step_model_base = pt2_model(t, k_fit, wn_fit, zeta_fit, theta_fit)
+    
+    # Adjusted model response
+    step_model_adj = pt2_model(t, k_fit, wn_adj, zeta_adj, theta_fit)
 
-    return step_response
+    # Feedforward (FF) introduces an open-loop derivative feed: y_ff(t) = FF * d/dt(step)
+    # Modeling the classic lead-zero kick: G_ff(s) = 1 + T_lead * s
+    if abs(delta_ff) > 0.0:
+        # Scale lead time constant by delta_ff (normalized against 100 FF standard scale)
+        tau_lead = (delta_ff / 100.0) * 0.012  # up to ~12ms phase lead kick
+        dt = t[1] - t[0]
+        d_step = np.zeros_like(step_model_adj)
+        d_step[1:] = np.diff(step_model_adj) / dt
+        # Smooth and add lead impulse kick
+        step_model_adj = step_model_adj + (tau_lead * d_step)
+
+    # Low I-gain steady state droop
+    if i_ratio < 0.3:
+        droop_factor = 0.75 + 0.25 * (i_ratio / 0.3)
+        step_model_adj = step_model_adj * droop_factor
+
+    # If ground truth baseline step is provided, add smooth differential delta to preserve empirical texture
+    if baseline_step is not None:
+        t_base_grid = np.linspace(0.0, 0.200, len(baseline_step))
+        delta_model = step_model_adj - step_model_base
+        delta_interp = np.interp(t_base_grid, t, delta_model)
+        return np.clip(baseline_step + delta_interp, -0.5, 3.0)
+
+    return step_model_adj
 
 
 def pt2_model(t, k, wn, zeta, theta):

@@ -276,73 +276,8 @@ if not selected_log_names:
     st.sidebar.warning("Please select at least one log.")
     st.stop()
 
-snr_slider = st.sidebar.slider("Wiener Deconvolution SNR (dB)", 5, 50, 30)
-
-# Filter Optimizer Sidebar Knobs
-st.sidebar.subheader("Filter Optimizer Setup")
-filter_tuning_mode = st.sidebar.selectbox(
-    "Tuning Mode",
-    ["Simplified Sliders", "Advanced Manual Settings"],
-    index=0,
-    key="opt_tuning_mode"
-)
-
-if filter_tuning_mode == "Simplified Sliders":
-    opt_gyro_mult = st.sidebar.slider("Gyro Filter Multiplier", 0.5, 2.0, 1.0, step=0.05, key="opt_gyro_mult")
-    opt_dterm_mult = st.sidebar.slider("D-Term Filter Multiplier", 0.5, 2.0, 1.0, step=0.05, key="opt_dterm_mult")
-    
-    # Base defaults scaled by multipliers
-    opt_lpf1_enabled = True
-    opt_lpf1_min = 250.0 * opt_gyro_mult
-    opt_lpf1_max = 500.0 * opt_gyro_mult
-    opt_lpf1_type = "PT1"
-    opt_lpf1_expo = 5.0
-    
-    opt_lpf2_enabled = True
-    opt_lpf2_static = 250.0 * opt_gyro_mult
-    opt_lpf2_type = "PT1"
-    
-    opt_notch_enabled = False
-    opt_notch_freq = 230.0
-    opt_notch_bw = 40.0
-else:
-    st.sidebar.markdown("**Gyro Lowpass 1 (Dynamic)**")
-    opt_lpf1_enabled = st.sidebar.checkbox("Enable Gyro LPF1", value=True, key="opt_lpf1_en")
-    opt_lpf1_min = st.sidebar.slider("LPF1 Min Cutoff (Hz)", 100.0, 500.0, 250.0, step=10.0, key="opt_lpf1_min")
-    opt_lpf1_max = st.sidebar.slider("LPF1 Max Cutoff (Hz)", 100.0, 500.0, 500.0, step=10.0, key="opt_lpf1_max")
-    opt_lpf1_type = st.sidebar.selectbox("LPF1 Type", ["PT1", "Biquad"], index=0, key="opt_lpf1_type")
-    opt_lpf1_expo = st.sidebar.slider("LPF1 Dynamic Expo", 1.0, 10.0, 5.0, step=0.5, key="opt_lpf1_expo")
-    
-    st.sidebar.markdown("**Gyro Lowpass 2 (Static)**")
-    opt_lpf2_enabled = st.sidebar.checkbox("Enable Gyro LPF2", value=True, key="opt_lpf2_en")
-    opt_lpf2_static = st.sidebar.slider("LPF2 Static Cutoff (Hz)", 100.0, 1000.0, 250.0, step=10.0, key="opt_lpf2_static")
-    opt_lpf2_type = st.sidebar.selectbox("LPF2 Type", ["PT1", "Biquad"], index=0, key="opt_lpf2_type")
-    
-    st.sidebar.markdown("**Static Notch Filter**")
-    opt_notch_enabled = st.sidebar.checkbox("Enable Static Notch", value=False, key="opt_notch_en")
-    opt_notch_freq = st.sidebar.slider("Notch Center Freq (Hz)", 100.0, 500.0, 230.0, step=5.0, key="opt_notch_freq")
-    opt_notch_bw = st.sidebar.slider("Notch Bandwidth (Hz)", 10.0, 150.0, 40.0, step=5.0, key="opt_notch_bw")
-    
-    opt_gyro_mult = 1.0
-    opt_dterm_mult = 1.0
-
-# Legacy filter stack configuration in sidebar
-st.sidebar.subheader("Filter Stack Setup")
-filter_type_lp2 = st.sidebar.selectbox("Gyro Lowpass 2 Type", ["PT1", "Biquad"], index=0)
-lp2_cutoff = st.sidebar.slider("Gyro Lowpass 2 Cutoff (Hz)", 50, 300, 100)
-
-static_notch_freq = st.sidebar.slider("Static Notch Center (Hz)", 100, 400, 230)
-static_notch_bw = st.sidebar.slider("Static Notch Bandwidth (Hz)", 10, 100, 40)
-
-# Q factor scaling conversion: Q_GUI = (Center / BW) * 100
-q_gui_static = (static_notch_freq / static_notch_bw) * 100.0
-st.sidebar.caption(f"Static Notch Q-GUI: `{q_gui_static:.1f}`")
-
-# RPM Notch configuration
-rpm_w1 = st.sidebar.slider("RPM Harmonic 1 Weight", 0, 100, 100)
-rpm_w2 = st.sidebar.slider("RPM Harmonic 2 Weight", 0, 100, 0) # Dimmed by default for triblades
-rpm_w3 = st.sidebar.slider("RPM Harmonic 3 Weight", 0, 100, 80)
-rpm_weights = [float(rpm_w1), float(rpm_w2), float(rpm_w3)]
+# Global controls in sidebar
+snr_slider = st.sidebar.slider("Wiener Deconvolution SNR (dB)", 5, 50, 30, help="Noise regularization parameter for setpoint tracking deconvolution.")
 
 # Load and show metadata for selected logs in sidebar
 st.sidebar.subheader("Log Metadata")
@@ -399,35 +334,9 @@ if st.session_state.active_craft_name is not None and st.session_state.active_cr
 
 st.session_state.active_craft_name = current_craft_name
 
-# Dynamic Sidebar Controllers
-if st.session_state.current_firmware == "INAV":
-    st.sidebar.subheader("INAV EZ-Tune Configurator")
-    inav_piff_override = st.sidebar.checkbox("Manual Fixed-Wing (PIFF) Override", value=(st.session_state.current_platform == "FIXED_WING"))
-    is_piff_active = (st.session_state.current_platform in ["FIXED_WING", "ROVER", "BOAT"]) or inav_piff_override
-    
-    sim_inav_response = st.sidebar.slider("Response Mult", 50, 200, 100, step=5, help="Scales P & FF gains")
-    if is_piff_active:
-        sim_inav_damping = 100  # D-gain is locked to 0 in memory
-        st.sidebar.caption("Fixed-Wing (PIFF) Mode: D-gain and Damping controls locked to 0.0.")
-    else:
-        sim_inav_damping = st.sidebar.slider("Damping Mult", 50, 200, 100, step=5, help="Scales D gain")
-    sim_inav_stability = st.sidebar.slider("Stability Mult", 50, 200, 100, step=5, help="Scales I gain")
-    
-    sim_bf_master = 100
-    sim_bf_damping = 100
-    sim_bf_tracking = 100
-    sim_bf_rpr = 100
-    sim_inav_fixed_wing = is_piff_active
-else:
-    st.sidebar.subheader("Betaflight Tuning Simulator Controls")
-    sim_bf_master = st.sidebar.slider("Master Multiplier", 50, 200, 100, step=5)
-    sim_bf_damping = st.sidebar.slider("Damping", 50, 200, 100, step=5)
-    sim_bf_tracking = st.sidebar.slider("Tracking", 50, 200, 100, step=5)
-    sim_bf_rpr = st.sidebar.slider("Pitch:Roll Ratio", 50, 150, 100, step=5)
-    sim_inav_fixed_wing = False
-    sim_inav_response = 100
-    sim_inav_damping = 100
-    sim_inav_stability = 100
+# Firmware state defaults
+is_inav = (st.session_state.current_firmware == "INAV")
+sim_inav_fixed_wing = (st.session_state.current_platform in ["FIXED_WING", "ROVER", "BOAT"])
 
 # Sidebar Presets Database Maintenance
 with st.sidebar.expander("⚙️ Presets Database", expanded=False):
@@ -1087,11 +996,15 @@ with tab_filter:
                 
             sim_stack.append(Notch(dyn_notch_f, dyn_notch_q / 100.0))
             
-            # Static Notch and RPM notch model from sidebar parameters
-            static_notch = Notch(static_notch_freq, q_gui_static / 100.0)
-            rpm_notch = RPMNotch(225.0, rpm_weights, Q_gui=150.0)
+            # Static Notch and RPM notch model
+            static_notch_hz = get_prop_val([f"gyro_{axis_str}_notch_hz", "gyro_soft_notch_hz"], 0.0)
+            if static_notch_hz > 0:
+                sim_stack.append(Notch(static_notch_hz, 1.5))
             
-            sim_stack.extend([static_notch, rpm_notch])
+            rpm_harmonics_cnt = int(get_prop_val(["gyro_rpm_notch_harmonics", "dshot_rpm_telemetry"], 0.0))
+            if rpm_harmonics_cnt > 0:
+                rpm_notch = RPMNotch(225.0, [100.0, 0.0, 80.0], Q_gui=150.0)
+                sim_stack.append(rpm_notch)
             
             # Run discrete model simulation
             freqs_f, mag, delay_ms, res_metrics = compute_stack_latency_summary_discrete(
@@ -1108,7 +1021,11 @@ with tab_filter:
             base_lpf1 = PT1(raw_lpf1_hz) if "PT1" in raw_lpf1_type else (PT2(raw_lpf1_hz) if "PT2" in raw_lpf1_type else Biquad(raw_lpf1_hz, 0.707))
             base_lpf2 = PT1(raw_lpf2_hz) if "PT1" in raw_lpf2_type else (PT2(raw_lpf2_hz) if "PT2" in raw_lpf2_type else Biquad(raw_lpf2_hz, 0.707))
             base_notch = Notch(raw_dyn_min_hz, raw_dyn_q / 100.0)
-            base_stack = [base_lpf1, base_lpf2, base_notch, static_notch, rpm_notch]
+            base_stack = [base_lpf1, base_lpf2, base_notch]
+            if static_notch_hz > 0:
+                base_stack.append(Notch(static_notch_hz, 1.5))
+            if rpm_harmonics_cnt > 0:
+                base_stack.append(RPMNotch(225.0, [100.0, 0.0, 80.0], Q_gui=150.0))
 
             freqs_base, mag_base, delay_ms_base, _ = compute_stack_latency_summary_discrete(base_stack, fs=fs_baseline)
             h_base = np.ones_like(freqs_base, dtype=complex)
@@ -1208,19 +1125,117 @@ with tab_optimizer:
     st.subheader("Interactive Filter Optimizer & Noise Rejection Studio")
     st.caption("Design, optimize, and simulate virtual gyro filter stacks against recorded flight vibration.")
 
-    # 1. Slider for Airframe Oscillation Frequency
-    col_fosc_sel, col_axis_opt = st.columns([2, 1])
+    # 1. Selector for Analysis Axis & Frame Oscillation Frequency
+    col_axis_opt, col_fosc_sel = st.columns([1, 2])
+    with col_axis_opt:
+        opt_axis = st.selectbox("Analysis Axis", [a.value.capitalize() for a in active_axes], index=0, key="opt_analysis_axis")
+        opt_axis_key = opt_axis.lower()
     with col_fosc_sel:
         f_osc = st.slider(
             "Airframe Oscillation Frequency ($F_{osc}$)",
             min_value=50.0, max_value=500.0, value=230.0, step=5.0,
             help="Frame mechanical resonance / motor oscillation center (default 230Hz for WHOOPs, ~50-100Hz for 5-inch frames)."
         )
-    with col_axis_opt:
-        opt_axis = st.selectbox("Analysis Axis", [a.value.capitalize() for a in active_axes], index=0, key="opt_analysis_axis")
-        opt_axis_key = opt_axis.lower()
 
-    # Build active (b, a) filter cascade from active sidebar knobs
+    # Extract filter settings from loaded flight log headers
+    first_headers_opt = st.session_state["loaded_headers"].get(first_log_name, {})
+    first_props_opt = first_headers_opt.get("raw_properties", first_headers_opt) if isinstance(first_headers_opt, dict) else {}
+
+    def get_hdr_opt_float(keys, default_v):
+        for k in keys:
+            for pk, pv in first_props_opt.items():
+                if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
+                    try:
+                        return float(pv)
+                    except Exception:
+                        pass
+        return default_v
+
+    def get_hdr_opt_str(keys, default_s):
+        for k in keys:
+            for pk, pv in first_props_opt.items():
+                if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
+                    return str(pv).upper().strip()
+        return default_s
+
+    # Parse multipliers & filter cutoffs from active log
+    raw_gyro_mult = get_hdr_opt_float(["simplified_gyro_filter_multiplier", "gyro_filter_multiplier"], 100.0)
+    bbl_gyro_mult = raw_gyro_mult / 100.0 if raw_gyro_mult > 10.0 else raw_gyro_mult
+
+    raw_dterm_mult = get_hdr_opt_float(["simplified_dterm_filter_multiplier", "dterm_filter_multiplier"], 100.0)
+    bbl_dterm_mult = raw_dterm_mult / 100.0 if raw_dterm_mult > 10.0 else raw_dterm_mult
+
+    bbl_lpf1_type_str = get_hdr_opt_str([f"gyro_lpf1_type", f"gyro_lowpass_type", f"gyro_{opt_axis_key}_lpf1_type"], "PT1")
+    bbl_lpf1_type_idx = 0 if "PT1" in bbl_lpf1_type_str else (1 if "PT2" in bbl_lpf1_type_str else 0)
+    bbl_lpf1_min_hz = get_hdr_opt_float(["gyro_lpf1_min_hz", f"gyro_{opt_axis_key}_lpf1_min_hz", "gyro_lowpass_hz"], 250.0)
+    bbl_lpf1_max_hz = get_hdr_opt_float(["gyro_lpf1_max_hz", f"gyro_{opt_axis_key}_lpf1_max_hz", "gyro_lowpass_hz"], 500.0)
+    bbl_lpf1_expo = get_hdr_opt_float(["gyro_lpf1_expo"], 5.0)
+
+    bbl_lpf2_type_str = get_hdr_opt_str([f"gyro_lpf2_type", f"gyro_lowpass2_type", f"gyro_{opt_axis_key}_lpf2_type"], "PT1")
+    bbl_lpf2_type_idx = 0 if "PT1" in bbl_lpf2_type_str else (1 if "PT2" in bbl_lpf2_type_str else 0)
+    bbl_lpf2_static_hz = get_hdr_opt_float(["gyro_lpf2_static_hz", "gyro_lowpass2_hz", f"gyro_{opt_axis_key}_lowpass2_hz"], 250.0)
+
+    bbl_notch_hz = get_hdr_opt_float(["gyro_soft_notch_hz", f"gyro_{opt_axis_key}_notch_hz"], 0.0)
+    bbl_notch_bw = get_hdr_opt_float(["gyro_soft_notch_cutoff", f"gyro_{opt_axis_key}_notch_cutoff"], 40.0)
+    bbl_notch_active = (bbl_notch_hz > 0.0)
+
+    # Filter Optimizer Interactive Controls
+    with st.expander(f"🎛️ Filter Stack Optimizer Configuration (Initialized from `{first_log_name}`)", expanded=True):
+        filter_tuning_mode = st.radio(
+            "Tuning Mode",
+            ["Simplified Multipliers", "Advanced Manual Filter Knobs"],
+            horizontal=True,
+            index=0,
+            key="opt_tuning_mode"
+        )
+
+        if filter_tuning_mode == "Simplified Multipliers":
+            col_m1, col_m2 = st.columns(2)
+            with col_m1:
+                opt_gyro_mult = st.slider("Gyro Filter Multiplier", 0.5, 2.0, float(np.clip(bbl_gyro_mult, 0.5, 2.0)), step=0.05, key="opt_gyro_mult", help="Scales Gyro LPF cutoffs up (less delay, less filtering) or down (more filtering).")
+            with col_m2:
+                opt_dterm_mult = st.slider("D-Term Filter Multiplier", 0.5, 2.0, float(np.clip(bbl_dterm_mult, 0.5, 2.0)), step=0.05, key="opt_dterm_mult", help="Scales D-Term LPF cutoffs.")
+            
+            # Base defaults scaled by multipliers
+            opt_lpf1_enabled = True
+            opt_lpf1_min = 250.0 * opt_gyro_mult
+            opt_lpf1_max = 500.0 * opt_gyro_mult
+            opt_lpf1_type = "PT1"
+            opt_lpf1_expo = 5.0
+            
+            opt_lpf2_enabled = True
+            opt_lpf2_static = 250.0 * opt_gyro_mult
+            opt_lpf2_type = "PT1"
+            
+            opt_notch_enabled = bbl_notch_active
+            opt_notch_freq = bbl_notch_hz if bbl_notch_active else 230.0
+            opt_notch_bw = bbl_notch_bw
+        else:
+            col_l1, col_l2, col_nt = st.columns(3)
+            with col_l1:
+                st.markdown("**Gyro Lowpass 1 (Dynamic)**")
+                opt_lpf1_enabled = st.checkbox("Enable Gyro LPF1", value=True, key="opt_lpf1_en")
+                opt_lpf1_min = st.slider("LPF1 Min Cutoff (Hz)", 100.0, 500.0, float(np.clip(bbl_lpf1_min_hz, 100.0, 500.0)), step=10.0, key="opt_lpf1_min")
+                opt_lpf1_max = st.slider("LPF1 Max Cutoff (Hz)", 100.0, 500.0, float(np.clip(bbl_lpf1_max_hz, 100.0, 500.0)), step=10.0, key="opt_lpf1_max")
+                opt_lpf1_type = st.selectbox("LPF1 Type", ["PT1", "Biquad"], index=bbl_lpf1_type_idx, key="opt_lpf1_type")
+                opt_lpf1_expo = st.slider("LPF1 Dynamic Expo", 1.0, 10.0, float(np.clip(bbl_lpf1_expo, 1.0, 10.0)), step=0.5, key="opt_lpf1_expo")
+            
+            with col_l2:
+                st.markdown("**Gyro Lowpass 2 (Static)**")
+                opt_lpf2_enabled = st.checkbox("Enable Gyro LPF2", value=True, key="opt_lpf2_en")
+                opt_lpf2_static = st.slider("LPF2 Static Cutoff (Hz)", 100.0, 1000.0, float(np.clip(bbl_lpf2_static_hz, 100.0, 1000.0)), step=10.0, key="opt_lpf2_static")
+                opt_lpf2_type = st.selectbox("LPF2 Type", ["PT1", "Biquad"], index=bbl_lpf2_type_idx, key="opt_lpf2_type")
+            
+            with col_nt:
+                st.markdown("**Static Notch Filter**")
+                opt_notch_enabled = st.checkbox("Enable Static Notch", value=bbl_notch_active, key="opt_notch_en")
+                opt_notch_freq = st.slider("Notch Center Freq (Hz)", 100.0, 500.0, float(np.clip(bbl_notch_hz if bbl_notch_hz > 0 else 230.0, 100.0, 500.0)), step=5.0, key="opt_notch_freq")
+                opt_notch_bw = st.slider("Notch Bandwidth (Hz)", 10.0, 150.0, float(np.clip(bbl_notch_bw, 10.0, 150.0)), step=5.0, key="opt_notch_bw")
+            
+            opt_gyro_mult = 1.0
+            opt_dterm_mult = 1.0
+
+    # Build active (b, a) filter cascade from active in-tab knobs
     opt_ba_list = []
     
     # LPF1 (evaluated at midpoint hover frequency for frequency response)
@@ -1618,47 +1633,80 @@ with tab_tuner:
             })
         st.dataframe(pd.DataFrame(diff_rows), width='stretch')
 
-    # 3. Dedicated Interactive Direct PID Sliders
+    # 3. Interactive Virtual Tuning Simulator Controls
     st.markdown("---")
-    st.markdown("### 🎛️ Interactive Virtual PID Sliders")
-    st.caption("Adjust P, I, D, and FF gains directly or sync with sidebar EZ-Tune/Betaflight multipliers to simulate real-time effects on step response.")
-
-    col_sl_p, col_sl_i, col_sl_d, col_sl_ff = st.columns(4)
-    
-    # Calculate slider defaults taking into account active sidebar multipliers
-    is_inav = (st.session_state.current_firmware == "INAV")
-    if not is_inav:
-        gains_slider_calc = calculate_betaflight_gains(
-            base_p=base_p, base_i=base_i, base_d=base_d,
-            master=sim_bf_master, damping=sim_bf_damping, tracking=sim_bf_tracking, rpr=sim_bf_rpr
+    with st.expander("🎛️ Virtual Tuning Simulator & Multiplier Studio", expanded=True):
+        tuner_mode = st.radio(
+            "Tuning Mode",
+            ["Direct PID Gains", "Simplified Firmware Multipliers (Betaflight/INAV)"],
+            horizontal=True,
+            index=0,
+            key=f"tuner_mode_{axis_key}"
         )
-        sim_auto_pids = gains_slider_calc.get(axis_key, {"P": base_p, "I": base_i, "D": base_d})
-        default_p = float(sim_auto_pids["P"])
-        default_i = float(sim_auto_pids["I"])
-        default_d = float(sim_auto_pids["D"])
-        default_ff = float(base_ff)
-    else:
-        sim_auto_pids = calculate_inav_gains(
-            base_p=base_p, base_i=base_i, base_d=base_d, base_ff=base_ff,
-            response=sim_inav_response, damping=sim_inav_damping, stability=sim_inav_stability
-        )
-        default_p = float(sim_auto_pids["P"])
-        default_i = float(sim_auto_pids["I"])
-        default_d = 0.0 if sim_inav_fixed_wing else float(sim_auto_pids["D"])
-        default_ff = float(sim_auto_pids.get("FF", base_ff))
 
-    with col_sl_p:
-        slider_p = st.slider(f"Proportional (P-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(default_p, 5.0, 150.0)), step=1.0, key=f"tuner_p_{axis_key}")
-    with col_sl_i:
-        slider_i = st.slider(f"Integral (I-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(default_i, 5.0, 150.0)), step=1.0, key=f"tuner_i_{axis_key}")
-    with col_sl_d:
-        if is_inav and sim_inav_fixed_wing:
-            slider_d = 0.0
-            st.slider(f"Derivative (D-Gain) [Locked]", min_value=0.0, max_value=0.0, value=0.0, disabled=True, key=f"tuner_d_{axis_key}")
+        is_inav = (st.session_state.current_firmware == "INAV")
+        if tuner_mode == "Simplified Firmware Multipliers (Betaflight/INAV)":
+            if is_inav:
+                col_m1, col_m2, col_m3 = st.columns(3)
+                with col_m1:
+                    sim_inav_response = st.slider("Response Multiplier (%)", 50, 200, 100, step=5, key=f"sim_inav_resp_{axis_key}", help="Scales P & FF gains")
+                with col_m2:
+                    if sim_inav_fixed_wing:
+                        sim_inav_damping = 100
+                        st.caption("Fixed-Wing (PIFF) Mode: D-gain locked to 0.")
+                    else:
+                        sim_inav_damping = st.slider("Damping Multiplier (%)", 50, 200, 100, step=5, key=f"sim_inav_damp_{axis_key}", help="Scales D gain")
+                with col_m3:
+                    sim_inav_stability = st.slider("Stability Multiplier (%)", 50, 200, 100, step=5, key=f"sim_inav_stab_{axis_key}", help="Scales I gain")
+                
+                sim_auto_pids = calculate_inav_gains(
+                    base_p=base_p, base_i=base_i, base_d=base_d, base_ff=base_ff,
+                    response=sim_inav_response, damping=sim_inav_damping, stability=sim_inav_stability
+                )
+                calc_p = float(sim_auto_pids["P"])
+                calc_i = float(sim_auto_pids["I"])
+                calc_d = 0.0 if sim_inav_fixed_wing else float(sim_auto_pids["D"])
+                calc_ff = float(sim_auto_pids.get("FF", base_ff))
+            else:
+                col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+                with col_m1:
+                    sim_bf_master = st.slider("Master Multiplier (%)", 50, 200, 100, step=5, key=f"sim_bf_master_{axis_key}")
+                with col_m2:
+                    sim_bf_damping = st.slider("Damping Multiplier (%)", 50, 200, 100, step=5, key=f"sim_bf_damping_{axis_key}")
+                with col_m3:
+                    sim_bf_tracking = st.slider("Tracking Multiplier (%)", 50, 200, 100, step=5, key=f"sim_bf_tracking_{axis_key}")
+                with col_m4:
+                    sim_bf_rpr = st.slider("Pitch:Roll Ratio (%)", 50, 150, 100, step=5, key=f"sim_bf_rpr_{axis_key}")
+
+                gains_slider_calc = calculate_betaflight_gains(
+                    base_p=base_p, base_i=base_i, base_d=base_d,
+                    master=sim_bf_master, damping=sim_bf_damping, tracking=sim_bf_tracking, rpr=sim_bf_rpr
+                )
+                sim_auto_pids = gains_slider_calc.get(axis_key, {"P": base_p, "I": base_i, "D": base_d})
+                calc_p = float(sim_auto_pids["P"])
+                calc_i = float(sim_auto_pids["I"])
+                calc_d = float(sim_auto_pids["D"])
+                calc_ff = float(base_ff)
+
+            slider_p = calc_p
+            slider_i = calc_i
+            slider_d = calc_d
+            slider_ff = calc_ff
+            st.info(f"**Calculated PID for {axis_key.capitalize()} Axis:** `P: {slider_p:.1f}` | `I: {slider_i:.1f}` | `D: {slider_d:.1f}` | `FF: {slider_ff:.1f}`")
         else:
-            slider_d = st.slider(f"Derivative (D-Gain)", min_value=0.0, max_value=120.0, value=float(np.clip(default_d, 0.0, 120.0)), step=1.0, key=f"tuner_d_{axis_key}")
-    with col_sl_ff:
-        slider_ff = st.slider(f"Feedforward (FF-Gain)", min_value=0.0, max_value=250.0, value=float(np.clip(default_ff, 0.0, 250.0)), step=2.0, key=f"tuner_ff_{axis_key}")
+            col_sl_p, col_sl_i, col_sl_d, col_sl_ff = st.columns(4)
+            with col_sl_p:
+                slider_p = st.slider(f"Proportional (P-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(base_p, 5.0, 150.0)), step=1.0, key=f"tuner_p_{axis_key}")
+            with col_sl_i:
+                slider_i = st.slider(f"Integral (I-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(base_i, 5.0, 150.0)), step=1.0, key=f"tuner_i_{axis_key}")
+            with col_sl_d:
+                if is_inav and sim_inav_fixed_wing:
+                    slider_d = 0.0
+                    st.slider(f"Derivative (D-Gain) [Locked]", min_value=0.0, max_value=0.0, value=0.0, disabled=True, key=f"tuner_d_{axis_key}")
+                else:
+                    slider_d = st.slider(f"Derivative (D-Gain)", min_value=0.0, max_value=120.0, value=float(np.clip(base_d, 0.0, 120.0)), step=1.0, key=f"tuner_d_{axis_key}")
+            with col_sl_ff:
+                slider_ff = st.slider(f"Feedforward (FF-Gain)", min_value=0.0, max_value=250.0, value=float(np.clip(base_ff, 0.0, 250.0)), step=2.0, key=f"tuner_ff_{axis_key}")
 
     simulated_pids = {"P": slider_p, "I": slider_i, "D": slider_d, "FF": slider_ff}
     firmware_str = "INAV" if is_inav else "BETAFLIGHT"
@@ -1686,18 +1734,7 @@ with tab_tuner:
     )
     t_orig_sec = t_orig_ms / 1000.0
 
-    # Simulate non-parametric calibrated prediction for new slider values
-    step_pred_full = simulate_non_parametric_response(
-        G_plant=G_plant,
-        new_pids=simulated_pids,
-        freqs=freqs,
-        firmware=firmware_str,
-        correction_filter=st.session_state.calibrated_plant
-    )
-    n_pts = len(t_orig_ms)
-    step_pred = step_pred_full[:n_pts] if len(step_pred_full) >= n_pts else np.pad(step_pred_full, (0, n_pts - len(step_pred_full)), mode='edge')
-
-    # Fit PT2 parametric model (Ideal LTI)
+    # Fit PT2 parametric model (Ideal LTI) on the baseline ground-truth curve
     if st.session_state.pt2_calibration is None:
         pt2_params = fit_pt2_model(t_orig_sec, step_orig)
         st.session_state.pt2_calibration = pt2_params
@@ -1705,6 +1742,31 @@ with tab_tuner:
         pt2_params = st.session_state.pt2_calibration
 
     step_pt2 = pt2_model(t_orig_sec, *pt2_params)
+
+    # Simulate dynamic physical step response prediction for new slider values
+    pids_unchanged = (
+        abs(simulated_pids["P"] - base_pids["P"]) < 0.1 and
+        abs(simulated_pids["I"] - base_pids["I"]) < 0.1 and
+        abs(simulated_pids["D"] - base_pids["D"]) < 0.1 and
+        abs(simulated_pids["FF"] - base_pids["FF"]) < 0.1
+    )
+
+    if pids_unchanged and st.session_state.calibrated_plant is None:
+        # Initial baseline: exactly overlay ground truth line
+        step_pred = step_orig.copy()
+    else:
+        step_pred_raw = simulate_non_parametric_response(
+            G_plant=G_plant,
+            new_pids=simulated_pids,
+            freqs=freqs,
+            firmware=firmware_str,
+            correction_filter=st.session_state.calibrated_plant,
+            base_pids=base_pids,
+            baseline_step=step_orig,
+            pt2_params=pt2_params
+        )
+        t_sim_ms = np.linspace(0, t_orig_ms[-1] if len(t_orig_ms) > 0 else 200.0, len(step_pred_raw))
+        step_pred = np.interp(t_orig_ms, t_sim_ms, step_pred_raw)
 
     # 5. Multi-Trace Plotly Chart with all selected logs
     st.markdown("### 📈 Step Response Simulation & Multi-Log Overlay")
@@ -2536,5 +2598,135 @@ with tab_presets:
                 })
 
             st.dataframe(pd.DataFrame(diff_rows), width='stretch', key=f"table_preset_diff_{selected_pm['id']}")
+
+            # 5. Preset-to-Preset Direct Comparator (Compare Any 2 Presets)
+            st.markdown("---")
+            with st.expander("🔬 Community Preset vs. Preset Comparator (Direct Tune Benchmark)", expanded=True):
+                st.markdown("Compare any two community presets head-to-head to examine differences in filtering philosophies, master multipliers, and PID curves.")
+                
+                col_p1, col_p2 = st.columns(2)
+                
+                # Full list of available preset labels
+                preset_select_options = [f"{p['title']} ({p['author']}) [{p['category']}]" for p in preset_matches]
+                
+                with col_p1:
+                    preset_a_label = st.selectbox(
+                        "Baseline Preset (Preset A):",
+                        preset_select_options,
+                        index=0,
+                        key="comp_preset_a_sel"
+                    )
+                with col_p2:
+                    default_b_idx = min(1, len(preset_select_options) - 1)
+                    preset_b_label = st.selectbox(
+                        "Comparison Preset (Preset B):",
+                        preset_select_options,
+                        index=default_b_idx,
+                        key="comp_preset_b_sel"
+                    )
+
+                idx_a = preset_select_options.index(preset_a_label)
+                idx_b = preset_select_options.index(preset_b_label)
+                pa = preset_matches[idx_a]
+                pb = preset_matches[idx_b]
+
+                # Fetch full CLI settings for both presets
+                conn_cmp = sqlite3.connect(presets_db_path)
+                c_cmp = conn_cmp.cursor()
+                c_cmp.execute("SELECT setting_name, setting_value FROM preset_settings WHERE preset_id = ?", (pa["id"],))
+                cli_a = dict(c_cmp.fetchall())
+                c_cmp.execute("SELECT setting_name, setting_value FROM preset_settings WHERE preset_id = ?", (pb["id"],))
+                cli_b = dict(c_cmp.fetchall())
+                conn_cmp.close()
+
+                # Visual Horizontal Ratio Comparison between Preset A and Preset B
+                categories_p2p = [
+                    "Roll P-Gain", "Roll D-Gain", "Pitch P-Gain", "Pitch D-Gain",
+                    "Roll P:D Ratio", "Pitch P:D Ratio", "Roll P:I Ratio", "Pitch:Roll P Ratio",
+                    "Gyro Filter Mult", "D-Term Filter Mult"
+                ]
+                vals_a = [
+                    pa["p_roll"], pa["d_roll"], pa["p_pitch"], pa["d_pitch"],
+                    pa["rpd"], pa["ppd"], pa["rpi"], pa["prp"],
+                    pa["gyro"], pa["dterm"]
+                ]
+                vals_b = [
+                    pb["p_roll"], pb["d_roll"], pb["p_pitch"], pb["d_pitch"],
+                    pb["rpd"], pb["ppd"], pb["rpi"], pb["prp"],
+                    pb["gyro"], pb["dterm"]
+                ]
+
+                fig_p2p = go.Figure()
+                fig_p2p.add_trace(go.Bar(
+                    y=categories_p2p,
+                    x=vals_a,
+                    name=f"Preset A: {pa['title']}",
+                    orientation='h',
+                    marker=dict(color='#00bcd4')
+                ))
+                fig_p2p.add_trace(go.Bar(
+                    y=categories_p2p,
+                    x=vals_b,
+                    name=f"Preset B: {pb['title']}",
+                    orientation='h',
+                    marker=dict(color='#e91e63')
+                ))
+
+                fig_p2p.update_layout(
+                    template="plotly_dark",
+                    title=f"Head-to-Head Comparison: {pa['title']} vs. {pb['title']}",
+                    barmode='group',
+                    xaxis=dict(title="Parameter / Ratio Value"),
+                    height=420,
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5)
+                )
+                st.plotly_chart(fig_p2p, width='stretch', key=f"chart_p2p_{pa['id']}_{pb['id']}")
+
+                # Detailed Head-to-Head Diff Table
+                all_keys = set(cli_a.keys()).union(set(cli_b.keys()))
+                
+                p2p_table_data = [
+                    ("Roll P-Gain", pa["p_roll"], pb["p_roll"]),
+                    ("Roll I-Gain", pa.get("i_roll", 50.0), pb.get("i_roll", 50.0)),
+                    ("Roll D-Gain", pa["d_roll"], pb["d_roll"]),
+                    ("Pitch P-Gain", pa["p_pitch"], pb["p_pitch"]),
+                    ("Pitch I-Gain", pa.get("i_pitch", 52.0), pb.get("i_pitch", 52.0)),
+                    ("Pitch D-Gain", pa["d_pitch"], pb["d_pitch"]),
+                    ("Roll P:D Ratio", pa["rpd"], pb["rpd"]),
+                    ("Pitch P:D Ratio", pb["ppd"], pb["ppd"]),
+                    ("Roll P:I Ratio", pa["rpi"], pb["rpi"]),
+                    ("Pitch:Roll P Ratio", pa["prp"], pb["prp"]),
+                    ("Gyro Filter Multiplier", pa["gyro"], pb["gyro"]),
+                    ("D-Term Filter Multiplier", pa["dterm"], pb["dterm"])
+                ]
+
+                # Append any remaining individual CLI settings
+                for k in sorted(all_keys):
+                    if k not in ["p_roll", "i_roll", "d_roll", "p_pitch", "i_pitch", "d_pitch"]:
+                        va = cli_a.get(k, 0.0)
+                        vb = cli_b.get(k, 0.0)
+                        p2p_table_data.append((f"CLI: {k}", va, vb))
+
+                p2p_rows = []
+                for p_name, val_a, val_b in p2p_table_data:
+                    diff_val = val_b - val_a
+                    diff_str = f"+{diff_val:.2f}" if diff_val > 0 else f"{diff_val:.2f}"
+                    
+                    if abs(diff_val) < 1e-4:
+                        status_str = "🟢 Identical"
+                    elif abs(diff_val) > 10.0:
+                        status_str = "🔴 Substantial Delta"
+                    else:
+                        status_str = "🟡 Slight Delta"
+
+                    p2p_rows.append({
+                        "Parameter / Setting": p_name,
+                        f"Preset A ({pa['title']})": f"{val_a:.2f}",
+                        f"Preset B ({pb['title']})": f"{val_b:.2f}",
+                        "Delta (B - A)": diff_str,
+                        "Status": status_str
+                    })
+
+                st.dataframe(pd.DataFrame(p2p_rows), width='stretch', key=f"table_p2p_diff_{pa['id']}_{pb['id']}")
 
 
