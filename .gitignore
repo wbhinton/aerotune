@@ -7,3 +7,14 @@
 parsed_*.db
 blackbox_all.db
 real_blackbox.db
+
+# rp1:start:v0.7.1
+# rp1 - Ignore transient work logs and caches
+.rp1/work/
+.rp1/*.log
+
+# rp1 - Track shared knowledge base and configurations
+!.rp1/context/
+!.rp1/settings.toml
+!.rp1/project_id
+# rp1:end:v0.7.1
