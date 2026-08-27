@@ -16,13 +16,10 @@ class FirmwareRouter:
         Detects firmware: "BETAFLIGHT" or "INAV".
         Detects platform: "MULTIROTOR", "FIXED_WING", "ROVER", or "BOAT".
         """
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-
-        # Query log headers
-        cursor.execute("SELECT name, value FROM headers WHERE log_id = ?", (log_id,))
-        headers = dict(cursor.fetchall())
-        conn.close()
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT name, value FROM headers WHERE log_id = ?", (log_id,))
+            headers = dict(cursor.fetchall())
 
         firmware_raw = headers.get("Firmware revision", "Betaflight").upper()
         firmware = "INAV" if "INAV" in firmware_raw else "BETAFLIGHT"

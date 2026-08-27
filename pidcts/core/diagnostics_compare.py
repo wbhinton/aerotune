@@ -46,35 +46,34 @@ def generate_differential_setup_info(log_id_a, log_id_b, db_path="blackbox_all.d
     Supports both key-value table schemas and raw_headers_json columns.
     """
     import json
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
 
-    def get_log_headers(target_id):
-        cursor.execute("PRAGMA table_info(headers)")
-        cols = [c[1] for c in cursor.fetchall()]
-        if "raw_headers_json" in cols:
-            cursor.execute("SELECT raw_headers_json FROM headers WHERE id = ?", (target_id,))
-            row = cursor.fetchone()
-            if row and row[0]:
-                try:
-                    return json.loads(row[0])
-                except Exception:
-                    pass
-        elif "name" in cols and "value" in cols:
-            id_col = "log_id" if "log_id" in cols else "id"
-            cursor.execute(f"SELECT name, value FROM headers WHERE {id_col} = ?", (target_id,))
-            return dict(cursor.fetchall())
-        else:
-            # Fallback to reading columns directly from headers table row
-            cursor.execute(f"SELECT * FROM headers WHERE id = ?", (target_id,))
-            row = cursor.fetchone()
-            if row:
-                return dict(zip(cols, row))
-        return {}
+        def get_log_headers(target_id):
+            cursor.execute("PRAGMA table_info(headers)")
+            cols = [c[1] for c in cursor.fetchall()]
+            if "raw_headers_json" in cols:
+                cursor.execute("SELECT raw_headers_json FROM headers WHERE id = ?", (target_id,))
+                row = cursor.fetchone()
+                if row and row[0]:
+                    try:
+                        return json.loads(row[0])
+                    except Exception:
+                        pass
+            elif "name" in cols and "value" in cols:
+                id_col = "log_id" if "log_id" in cols else "id"
+                cursor.execute(f"SELECT name, value FROM headers WHERE {id_col} = ?", (target_id,))
+                return dict(cursor.fetchall())
+            else:
+                # Fallback to reading columns directly from headers table row
+                cursor.execute(f"SELECT * FROM headers WHERE id = ?", (target_id,))
+                row = cursor.fetchone()
+                if row:
+                    return dict(zip(cols, row))
+            return {}
 
-    headers_a = get_log_headers(log_id_a)
-    headers_b = get_log_headers(log_id_b)
-    conn.close()
+        headers_a = get_log_headers(log_id_a)
+        headers_b = get_log_headers(log_id_b)
 
     diff_data = []
     # Combine keys

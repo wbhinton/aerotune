@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import numpy as np
 import pandas as pd
 from typing import Dict, Any, Optional
@@ -16,7 +17,7 @@ class BlackboxDB:
     def _init_schema(self):
         # We only create these tables if they don't exist and are not conflictual
         if not self._table_exists("headers") or self._has_column("headers", "firmware"):
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS headers (
@@ -29,7 +30,7 @@ class BlackboxDB:
                 """)
                 conn.commit()
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS telemetry (
@@ -63,13 +64,13 @@ class BlackboxDB:
             conn.commit()
 
     def _table_exists(self, table_name: str) -> bool:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
             return cursor.fetchone() is not None
 
     def _has_column(self, table_name: str, column_name: str) -> bool:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute(f"PRAGMA table_info({table_name})")
             cols = [c[1] for c in cursor.fetchall()]
@@ -83,7 +84,7 @@ class BlackboxDB:
         if not self._table_exists("headers"):
             return []
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             if self._has_column("headers", "raw_headers_json"):
                 cursor.execute("SELECT id, segment_index, raw_headers_json FROM headers ORDER BY id ASC")
@@ -113,12 +114,12 @@ class BlackboxDB:
         if not self._table_exists("headers"):
             return None
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             
             if self._has_column("headers", "raw_headers_json"):
                 if segment_id is not None:
-                    cursor.execute("SELECT raw_headers_json FROM headers WHERE id = ? LIMIT 1", (segment_id,))
+                    cursor.execute("SELECT raw_headers_json FROM headers WHERE id = ?", (segment_id,))
                 else:
                     cursor.execute("SELECT raw_headers_json FROM headers ORDER BY id ASC LIMIT 1")
                 row = cursor.fetchone()
@@ -168,7 +169,7 @@ class BlackboxDB:
         is_parsed_bbl = self._table_exists("headers") and self._has_column("headers", "raw_headers_json")
         
         if is_parsed_bbl and self._table_exists("log_data"):
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
                 cursor.execute("PRAGMA table_info(log_data)")
                 db_cols = [c[1] for c in cursor.fetchall()]
@@ -296,7 +297,7 @@ class BlackboxDB:
             return result
 
         elif self._table_exists("telemetry"):
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 df = pd.read_sql_query("SELECT * FROM telemetry ORDER BY microseconds ASC", conn)
             return {
                 col: np.ascontiguousarray(df[col].to_numpy(dtype=np.float64))
@@ -307,11 +308,11 @@ class BlackboxDB:
 
     def write_header(self, firmware: str, logging_rate: int, hardware: str, gyro_rate: int) -> int:
         if self._table_exists("headers") and not self._has_column("headers", "firmware"):
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 conn.execute("DROP TABLE headers")
             self._init_schema()
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO headers (firmware, logging_rate, hardware, gyro_rate)
@@ -321,7 +322,7 @@ class BlackboxDB:
             return cursor.lastrowid
 
     def write_telemetry_batch(self, rows: list):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.executemany("""
                 INSERT OR REPLACE INTO telemetry (
@@ -348,34 +349,33 @@ class BetaflightPresetParser:
 
     def _init_tables(self):
         """Initializes tables inside our dedicated, persistent database cache."""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Primary metadata table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS community_presets (
-                preset_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT,
-                author TEXT,
-                category TEXT,
-                firmware_version TEXT,
-                description TEXT,
-                file_path TEXT UNIQUE
-            )
-        ''')
-        
-        # Associated parameter settings table (only numeric settings)
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS preset_settings (
-                preset_id INTEGER,
-                setting_name TEXT,
-                setting_value REAL,
-                PRIMARY KEY (preset_id, setting_name),
-                FOREIGN KEY (preset_id) REFERENCES community_presets(preset_id)
-            )
-        ''')
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            
+            # Primary metadata table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS community_presets (
+                    preset_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT,
+                    author TEXT,
+                    category TEXT,
+                    firmware_version TEXT,
+                    description TEXT,
+                    file_path TEXT UNIQUE
+                )
+            ''')
+            
+            # Associated parameter settings table (only numeric settings)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS preset_settings (
+                    preset_id INTEGER,
+                    setting_name TEXT,
+                    setting_value REAL,
+                    PRIMARY KEY (preset_id, setting_name),
+                    FOREIGN KEY (preset_id) REFERENCES community_presets(preset_id)
+                )
+            ''')
+            conn.commit()
 
     @staticmethod
     def parse_cli_parameters(cli_payload):
@@ -438,69 +438,68 @@ class OnlinePresetScraper:
         ]
         print(f"Filtered down to {len(target_presets)} target tuning and filtering presets.")
 
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
 
-        # Step 2: Surgically download CLI scripts and ingest
-        for idx, preset in enumerate(target_presets):
-            file_path = preset.get("fullPath") or preset.get("filePath")
-            if not file_path:
-                continue
-
-            raw_url = f"{self.RAW_BASE_URL}{file_path}"
-            title = preset.get("title") or "Unknown Preset"
-            author = preset.get("author") or "Unknown Author"
-            category = preset.get("category") or "TUNE"
-            
-            # Handle firmware_version if array or string
-            fw_val = preset.get("firmware_version") or preset.get("firmwareVersion") or "4.5"
-            if isinstance(fw_val, list):
-                fw_str = ", ".join(str(x) for x in fw_val)
-            else:
-                fw_str = str(fw_val)
-
-            # Handle description if array or string
-            desc_val = preset.get("description") or ""
-            if isinstance(desc_val, list):
-                desc_str = "\n".join(str(x) for x in desc_val)
-            else:
-                desc_str = str(desc_val)
-
-            print(f"[{idx+1}/{len(target_presets)}] Fetching raw script: {title}")
-            
-            try:
-                raw_response = requests.get(raw_url)
-                if raw_response.status_code != 200:
-                    print(f"⚠️ Warning: Failed to fetch CLI text for {title}")
+            # Step 2: Surgically download CLI scripts and ingest
+            for idx, preset in enumerate(target_presets):
+                file_path = preset.get("fullPath") or preset.get("filePath")
+                if not file_path:
                     continue
 
-                cli_payload = raw_response.text
+                raw_url = f"{self.RAW_BASE_URL}{file_path}"
+                title = preset.get("title") or "Unknown Preset"
+                author = preset.get("author") or "Unknown Author"
+                category = preset.get("category") or "TUNE"
+                
+                # Handle firmware_version if array or string
+                fw_val = preset.get("firmware_version") or preset.get("firmwareVersion") or "4.5"
+                if isinstance(fw_val, list):
+                    fw_str = ", ".join(str(x) for x in fw_val)
+                else:
+                    fw_str = str(fw_val)
 
-                # Insert metadata directly from pre-parsed index.json
-                cursor.execute('''
-                    INSERT OR REPLACE INTO community_presets 
-                    (title, author, category, firmware_version, description, file_path)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                ''', (
-                    title,
-                    author,
-                    category,
-                    fw_str,
-                    desc_str,
-                    file_path
-                ))
-                preset_id = cursor.lastrowid
+                # Handle description if array or string
+                desc_val = preset.get("description") or ""
+                if isinstance(desc_val, list):
+                    desc_str = "\n".join(str(x) for x in desc_val)
+                else:
+                    desc_str = str(desc_val)
 
-                # Parse and save individual CLI parameters
-                settings = self.parser.parse_cli_parameters(cli_payload)
-                for name, val in settings.items():
+                print(f"[{idx+1}/{len(target_presets)}] Fetching raw script: {title}")
+                
+                try:
+                    raw_response = requests.get(raw_url)
+                    if raw_response.status_code != 200:
+                        print(f"⚠️ Warning: Failed to fetch CLI text for {title}")
+                        continue
+
+                    cli_payload = raw_response.text
+
+                    # Insert metadata directly from pre-parsed index.json
                     cursor.execute('''
-                        INSERT OR REPLACE INTO preset_settings (preset_id, setting_name, setting_value)
-                        VALUES (?, ?, ?)
-                    ''', (preset_id, name, val))
-            except Exception as e:
-                print(f"⚠️ Error ingesting {title}: {e}")
+                        INSERT OR REPLACE INTO community_presets 
+                        (title, author, category, firmware_version, description, file_path)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    ''', (
+                        title,
+                        author,
+                        category,
+                        fw_str,
+                        desc_str,
+                        file_path
+                    ))
+                    preset_id = cursor.lastrowid
 
-        conn.commit()
-        conn.close()
+                    # Parse and save individual CLI parameters
+                    settings = self.parser.parse_cli_parameters(cli_payload)
+                    for name, val in settings.items():
+                        cursor.execute('''
+                            INSERT OR REPLACE INTO preset_settings (preset_id, setting_name, setting_value)
+                            VALUES (?, ?, ?)
+                        ''', (preset_id, name, val))
+                except Exception as e:
+                    print(f"⚠️ Error ingesting {title}: {e}")
+
+            conn.commit()
         print("Persistent Community Presets Database Synchronization Complete!")

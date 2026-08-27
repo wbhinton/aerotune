@@ -61,69 +61,68 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
             
         try:
             # Connect to create tables
-            conn = sqlite3.connect(db_path)
-            cursor = conn.cursor()
-            
-            # Create Rust headers table format
-            cursor.execute("""
-                CREATE TABLE headers (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    file_name TEXT,
-                    segment_index INTEGER,
-                    raw_headers_json TEXT
+            with sqlite3.connect(db_path) as conn:
+                cursor = conn.cursor()
+                
+                # Create Rust headers table format
+                cursor.execute("""
+                    CREATE TABLE headers (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        file_name TEXT,
+                        segment_index INTEGER,
+                        raw_headers_json TEXT
+                    )
+                """)
+                
+                # Create Rust log_data table format
+                cursor.execute("""
+                    CREATE TABLE log_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        segment_id INTEGER,
+                        frame_type TEXT,
+                        time INTEGER,
+                        "gyroADC[0]" INTEGER,
+                        "gyroADC[1]" INTEGER,
+                        "gyroADC[2]" INTEGER,
+                        "rcCommand[0]" INTEGER,
+                        "rcCommand[1]" INTEGER,
+                        "rcCommand[2]" INTEGER,
+                        "rcCommand[3]" INTEGER,
+                        "axisP[0]" INTEGER,
+                        "axisD[0]" INTEGER,
+                        "axisI[0]" INTEGER,
+                        "axisF[0]" INTEGER,
+                        "motor[0]" INTEGER,
+                        "motor[1]" INTEGER,
+                        "motor[2]" INTEGER,
+                        "motor[3]" INTEGER,
+                        vbat INTEGER
+                    )
+                """)
+                
+                # Insert a mock header
+                raw_headers = {
+                    "Firmware revision": "Betaflight 4.5.0",
+                    "looptime": "125",
+                    "boardIdentifier": "TEST_FC_BOARD"
+                }
+                cursor.execute(
+                    "INSERT INTO headers (file_name, segment_index, raw_headers_json) VALUES (?, ?, ?)",
+                    ("flight_log.bbl", 0, json.dumps(raw_headers))
                 )
-            """)
-            
-            # Create Rust log_data table format
-            cursor.execute("""
-                CREATE TABLE log_data (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    segment_id INTEGER,
-                    frame_type TEXT,
-                    time INTEGER,
-                    "gyroADC[0]" INTEGER,
-                    "gyroADC[1]" INTEGER,
-                    "gyroADC[2]" INTEGER,
-                    "rcCommand[0]" INTEGER,
-                    "rcCommand[1]" INTEGER,
-                    "rcCommand[2]" INTEGER,
-                    "rcCommand[3]" INTEGER,
-                    "axisP[0]" INTEGER,
-                    "axisD[0]" INTEGER,
-                    "axisI[0]" INTEGER,
-                    "axisF[0]" INTEGER,
-                    "motor[0]" INTEGER,
-                    "motor[1]" INTEGER,
-                    "motor[2]" INTEGER,
-                    "motor[3]" INTEGER,
-                    vbat INTEGER
-                )
-            """)
-            
-            # Insert a mock header
-            raw_headers = {
-                "Firmware revision": "Betaflight 4.5.0",
-                "looptime": "125",
-                "boardIdentifier": "TEST_FC_BOARD"
-            }
-            cursor.execute(
-                "INSERT INTO headers (file_name, segment_index, raw_headers_json) VALUES (?, ?, ?)",
-                ("flight_log.bbl", 0, json.dumps(raw_headers))
-            )
-            
-            # Insert some mock log frames (simulate [1000, 2000] throttle and motors)
-            cursor.execute("""
-                INSERT INTO log_data (
-                    segment_id, frame_type, time,
-                    "gyroADC[0]", "gyroADC[1]", "gyroADC[2]",
-                    "rcCommand[0]", "rcCommand[1]", "rcCommand[2]", "rcCommand[3]",
-                    "axisP[0]", "axisD[0]", "axisI[0]", "axisF[0]",
-                    "motor[0]", "motor[1]", "motor[2]", "motor[3]",
-                    vbat
-                ) VALUES (1, 'I', 1000, 10, 20, 30, 100, 200, 300, 1500, 5, 2, 1, 0, 1200, 1300, 1400, 1500, 160)
-            """)
-            conn.commit()
-            conn.close()
+                
+                # Insert some mock log frames (simulate [1000, 2000] throttle and motors)
+                cursor.execute("""
+                    INSERT INTO log_data (
+                        segment_id, frame_type, time,
+                        "gyroADC[0]", "gyroADC[1]", "gyroADC[2]",
+                        "rcCommand[0]", "rcCommand[1]", "rcCommand[2]", "rcCommand[3]",
+                        "axisP[0]", "axisD[0]", "axisI[0]", "axisF[0]",
+                        "motor[0]", "motor[1]", "motor[2]", "motor[3]",
+                        vbat
+                    ) VALUES (1, 'I', 1000, 10, 20, 30, 100, 200, 300, 1500, 5, 2, 1, 0, 1200, 1300, 1400, 1500, 160)
+                """)
+                conn.commit()
             
             # Initialize BlackboxDB on the temp db
             db = BlackboxDB(db_path)
