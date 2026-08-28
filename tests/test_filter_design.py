@@ -1,13 +1,13 @@
 import unittest
 import numpy as np
 
-from pidcts.core.filter_design import (
+from aerotune.core.filter_design import (
     bf_ptn_gain, bf_ptn_response, group_delay_ms, controller_response,
     noise_transmission, predicted_motor_noise_rms, noise_delay_tradeoff,
     recommend_from_pareto, recommend_notches, notch_stack_response,
 )
-from pidcts.core.filters import get_pt1_coefficients
-from pidcts.core.noise_analysis import SpectralPeak
+from aerotune.core.filters import get_pt1_coefficients
+from aerotune.core.noise_analysis import SpectralPeak
 
 
 class TestBetaflightPTn(unittest.TestCase):
@@ -122,7 +122,7 @@ class TestNotchRecommendation(unittest.TestCase):
 
 class TestDynamicFilterSpeed(unittest.TestCase):
     def test_tv_pt1_matches_reference_loop(self):
-        from pidcts.core.test_signal import _tv_pt1
+        from aerotune.core.test_signal import _tv_pt1
         rng = np.random.default_rng(0)
         x = rng.standard_normal(5000)
         k = np.clip(rng.random(5000) * 0.1 + 0.02, 0, 1)

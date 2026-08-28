@@ -1,11 +1,11 @@
 import unittest
 import numpy as np
-from pidcts.betaflight.damping_pd import estimate_step_response_wiener, compute_metrics, generate_tuning_report
-from pidcts.core.models import PIDAxis
-from pidcts.core.filters import PT1, Notch, compute_stack_latency_summary
-from pidcts.core.telemetry import compute_throttle_spectrogram
+from aerotune.betaflight.damping_pd import estimate_step_response_wiener, compute_metrics, generate_tuning_report
+from aerotune.core.models import PIDAxis
+from aerotune.core.filters import PT1, Notch, compute_stack_latency_summary
+from aerotune.core.telemetry import compute_throttle_spectrogram
 
-class TestPIDCTSRestructuredBackend(unittest.TestCase):
+class TestAeroTuneRestructuredBackend(unittest.TestCase):
     def setUp(self):
         self.fs = 2000
         self.t = np.arange(2000) / self.fs
@@ -52,7 +52,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         import tempfile
         import json
         import sqlite3
-        from pidcts.core.database import BlackboxDB
+        from aerotune.core.database import BlackboxDB
         import os
 
         # Create a temporary database
@@ -158,7 +158,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
                 os.remove(db_path)
 
     def test_compute_band_noise(self):
-        from pidcts.core.telemetry import compute_band_noise
+        from aerotune.core.telemetry import compute_band_noise
         signals = np.random.normal(0, 1.0, (4, 4000))
         res = compute_band_noise(signals, self.fs)
         self.assertIn("channels", res)
@@ -166,7 +166,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         self.assertIn("propwash", res["channels"][0])
 
     def test_discrete_filters_new(self):
-        from pidcts.core.filters import Biquad, PT2, compute_stack_latency_summary_discrete
+        from aerotune.core.filters import Biquad, PT2, compute_stack_latency_summary_discrete
         pt1 = PT1(100)
         pt2 = PT2(100)
         bq = Biquad(100, 0.707)
@@ -185,7 +185,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         self.assertTrue(res_metrics["group_delay_ms"] > 0)
 
     def test_compute_rpm_harmonics_and_notch(self):
-        from pidcts.core.telemetry import compute_rpm_harmonics_and_notch
+        from aerotune.core.telemetry import compute_rpm_harmonics_and_notch
         data = {
             "throttle": np.linspace(0, 1, 1000),
             "motorRpm[0]": np.linspace(2000, 25000, 1000),
@@ -197,7 +197,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         self.assertEqual(len(res["harmonic_1"]), 100)
         self.assertEqual(len(res["dynamic_notch"]), 100)
     def test_spectral_analyzer(self):
-        from pidcts.core.spectral_analyzer import get_gyro_dataset, render_matplotlib_psd_grid
+        from aerotune.core.spectral_analyzer import get_gyro_dataset, render_matplotlib_psd_grid
         log_data = {
             "gyro_roll": np.random.normal(0, 1.0, 1000),
             "gyro_pitch": np.random.normal(0, 1.0, 1000),
@@ -212,7 +212,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         self.assertIsNotNone(fig)
 
     def test_spectrogram_analyzer(self):
-        from pidcts.core.spectrogram_analyzer import calculate_sdft_resolution, calculate_q_factor_at_3db, compute_spectrogram_100_bins
+        from aerotune.core.spectrogram_analyzer import calculate_sdft_resolution, calculate_q_factor_at_3db, compute_spectrogram_100_bins
         res = calculate_sdft_resolution(500.0)
         self.assertAlmostEqual(res, 13.88888888888889)
         
@@ -231,7 +231,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
         self.assertEqual(psd_matrix.shape, (100, len(f_bins)))
 
     def test_mechanical_diagnostics(self):
-        from pidcts.core.mechanical_diagnostics import run_mechanical_health_analysis
+        from aerotune.core.mechanical_diagnostics import run_mechanical_health_analysis
         from unittest.mock import patch
         motor_signals = np.random.normal(0, 1.0, (4, 1000))
         throttle = np.linspace(0, 1.0, 1000)
@@ -243,7 +243,7 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
             run_mechanical_health_analysis(motor_signals, throttle, 2000.0, "test_key")
 
     def test_drone_tuning_optimizer(self):
-        from pidcts.core.optimizer import DroneTuningProblem, run_pid_swarm_optimization, guess_aircraft_class, CLASS_PROFILES
+        from aerotune.core.optimizer import DroneTuningProblem, run_pid_swarm_optimization, guess_aircraft_class, CLASS_PROFILES
         
         # Test class guessing helper
         self.assertEqual(guess_aircraft_class({"craft_name": "Mobula6 Whoop"}), "MICRO_1S")

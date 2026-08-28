@@ -3,7 +3,7 @@ closed-loop noise transmission, the noise/delay Pareto frontier, and notch
 recommendation from fitted spectral peaks.
 
 Pure NumPy / SciPy. The Betaflight-accurate models here are *opt-in* — the UI
-default stays on the existing :mod:`pidcts.core.filters` formulas.
+default stays on the existing :mod:`aerotune.core.filters` formulas.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover
     _trapz = getattr(np, "trapezoid", getattr(np, "trapz"))
 
-from pidcts.core.filters import (
+from aerotune.core.filters import (
     get_pt1_coefficients,
     get_biquad_lpf_coefficients,
     get_notch_coefficients,
@@ -93,7 +93,7 @@ def controller_response(
     pids: dict, freqs: np.ndarray, firmware: str = "BETAFLIGHT", d_lpf_hz: float = 100.0
 ) -> np.ndarray:
     """C(jw) = P + I/jw + D*jw / (1 + jw/w_dpole), in firmware-scaled units."""
-    from pidcts.core.simulator import (
+    from aerotune.core.simulator import (
         BF_P_SCALE, BF_I_SCALE, BF_D_SCALE, INAV_P_SCALE, INAV_I_SCALE, INAV_D_SCALE,
     )
     bf = firmware.upper() != "INAV"

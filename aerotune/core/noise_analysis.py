@@ -295,7 +295,7 @@ def detect_spectral_peaks(
     """Find spectral peaks and fit a Lorentzian to each => ``(f0, Q, FWHM)``.
 
     That triple is exactly what parameterises a notch, so this is the input to
-    :func:`pidcts.core.filter_design.recommend_notches`.
+    :func:`aerotune.core.filter_design.recommend_notches`.
     """
     freqs = np.asarray(freqs, dtype=float)
     psd = np.asarray(psd, dtype=float)

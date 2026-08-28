@@ -1,7 +1,7 @@
 import numpy as np
 import sqlite3
 from scipy.signal import welch
-from pidcts.betaflight.damping_pd import estimate_step_response_wiener
+from aerotune.betaflight.damping_pd import estimate_step_response_wiener
 
 # Scaling Constants
 BF_P_SCALE = 0.032029

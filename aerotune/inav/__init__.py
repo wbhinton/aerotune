@@ -1,1 +1,1 @@
-# pidcts.inav package init
+# aerotune.inav package init

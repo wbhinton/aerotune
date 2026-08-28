@@ -1,7 +1,7 @@
 import numpy as np
 import os
 from scipy.signal import lfilter, butter, bilinear, sosfilt
-from pidcts.core.database import BlackboxDB
+from aerotune.core.database import BlackboxDB
 
 def generate_telemetry_log(db_path: str = "blackbox_all.db", duration_seconds: float = 10.0, fs: int = 2000):
     num_samples = int(duration_seconds * fs)

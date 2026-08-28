@@ -1,6 +1,6 @@
 import numpy as np
 from scipy.fft import fft, ifft
-from pidcts.core.models import PIDAxis, TimeDomainMetrics, TuningReport
+from aerotune.core.models import PIDAxis, TimeDomainMetrics, TuningReport
 
 PTERM_SCALE = 0.032029
 ITERM_SCALE = 0.244381

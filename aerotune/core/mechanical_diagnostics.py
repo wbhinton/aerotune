@@ -3,7 +3,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 from typing import Dict, Any
-from pidcts.core.telemetry import compute_band_noise
+from aerotune.core.telemetry import compute_band_noise
 
 def run_mechanical_health_analysis(
     motor_signals: np.ndarray,

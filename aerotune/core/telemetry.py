@@ -3,7 +3,7 @@ import logging
 from scipy.signal import welch
 from typing import Tuple, Dict, Any
 
-logger = logging.getLogger("pidcts.telemetry")
+logger = logging.getLogger("aerotune.telemetry")
 
 def calculate_fs(median_dT_micros: float) -> float:
     """

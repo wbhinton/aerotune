@@ -1,6 +1,6 @@
-# PIDCTS: PID CLI Tuning Suite
+# AeroTune: FPV Telemetry Tuning Suite
 
-PIDCTS is a modern, high-performance, open-source FPV telemetry analysis and digital signal processing suite. Designed as a Python-based alternative to bloated MATLAB/Octave environments, PIDCTS leverages the NumPy/SciPy stack and Streamlit to provide real-time, interactive insights for tuning high-frequency flight controllers (e.g. Betaflight 2026.06).
+AeroTune is a modern, high-performance, open-source FPV telemetry analysis and digital signal processing suite. Designed as a Python-based alternative to bloated MATLAB/Octave environments, AeroTune leverages the NumPy/SciPy stack and Streamlit to provide real-time, interactive insights for tuning high-frequency flight controllers (e.g. Betaflight 2026.06).
 
 ---
 
@@ -19,7 +19,7 @@ PIDCTS is a modern, high-performance, open-source FPV telemetry analysis and dig
 ## Directory Structure
 
 ```
-├── pidcts/
+├── aerotune/
 │   ├── core/
 │   │   ├── database.py     # SQLite database interface & memory mapping
 │   │   ├── models.py       # Pydantic schemas for type safety
@@ -42,8 +42,8 @@ PIDCTS is a modern, high-performance, open-source FPV telemetry analysis and dig
 
 1. **Clone the repository**:
    ```bash
-   git clone git@github.com:wbhinton/pidcts.git
-   cd pidcts
+   git clone git@github.com:wbhinton/aerotune.git
+   cd aerotune
    ```
 
 2. **Install dependencies**:

@@ -1,1 +1,1 @@
-# pidcts.betaflight package init
+# aerotune.betaflight package init

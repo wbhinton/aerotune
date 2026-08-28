@@ -18,3 +18,10 @@ real_blackbox.db
 !.rp1/settings.toml
 !.rp1/project_id
 # rp1:end:v0.7.1
+
+# Python bytecode / caches
+__pycache__/
+*.pyc
+*.pyo
+*.nbc
+*.nbi

@@ -1,1 +1,1 @@
-# pidcts.core package init
+# aerotune.core package init

@@ -1,6 +1,6 @@
 import numpy as np
 from scipy.signal import lfilter
-from pidcts.core.filters import (
+from aerotune.core.filters import (
     get_pt1_coefficients,
     get_biquad_lpf_coefficients,
     get_notch_coefficients,

@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 
-from pidcts.core.noise_analysis import (
+from aerotune.core.noise_analysis import (
     robust_welch, spectral_flatness, estimate_frf, stft_spectrogram,
     order_track, detect_spectral_peaks, nmf_unmix, bootstrap_psd_ci,
     bootstrap_metric_ci,

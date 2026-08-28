@@ -5,7 +5,7 @@ import os
 
 @click.group()
 def main():
-    """PIDCTS: PID CLI Tuning Suite for FPV Telemetry Analysis."""
+    """AeroTune — FPV/UAV flight-tuning analysis suite."""
     pass
 
 @main.command()
@@ -14,7 +14,7 @@ def main():
 def simulate(db, duration):
     """Generate realistic 2kHz simulated flight telemetry."""
     click.echo(f"Initializing simulation for {duration}s at 2kHz logging rate...")
-    from pidcts.core.simulate import generate_telemetry_log
+    from aerotune.core.simulate import generate_telemetry_log
     generate_telemetry_log(db_path=db, duration_seconds=duration)
     click.echo("Simulation complete! Run 'python cli.py run' to view the telemetry.")
 
@@ -52,7 +52,7 @@ def parse(input, output):
 @click.option("--port", default=8501, help="Port to run Streamlit server on.")
 def run(port):
     """Launch the reactive Streamlit dashboard."""
-    click.echo(f"Starting PIDCTS Streamlit dashboard on port {port}...")
+    click.echo(f"Starting AeroTune dashboard on port {port}...")
     
     app_path = os.path.join(os.path.dirname(__file__), "streamlit_app.py")
     
@@ -72,7 +72,7 @@ def run(port):
 def sync_presets(db):
     """Synchronize community tune and filter presets from Betaflight GitHub repository."""
     click.echo("Connecting to Betaflight Presets Repository...")
-    from pidcts.core.database import OnlinePresetScraper
+    from aerotune.core.database import OnlinePresetScraper
     scraper = OnlinePresetScraper(db_path=db)
     scraper.fetch_and_ingest_all_presets()
     click.echo(f"Synchronization complete! Presets stored in '{db}'.")
