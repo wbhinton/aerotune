@@ -276,8 +276,22 @@ if not selected_log_names:
     st.sidebar.warning("Please select at least one log.")
     st.stop()
 
-# Global controls in sidebar
-snr_slider = st.sidebar.slider("Wiener Deconvolution SNR (dB)", 5, 50, 30, help="Noise regularization parameter for setpoint tracking deconvolution.")
+# Aircraft Class & Safety Selection (Configures Global Swarm Optimizer Space & Safety Envelopes)
+from pidcts.core.optimizer import CLASS_PROFILES, guess_aircraft_class
+
+first_log_name_init = selected_log_names[0]
+first_log_headers_init = st.session_state["loaded_headers"].get(first_log_name_init, {})
+inferred_class = guess_aircraft_class(first_log_headers_init)
+class_options = ["MICRO_1S", "TOOTHPICK_3IN", "MIDSIZED_5IN", "CINEMATIC_7IN", "CINELIFTER_10IN"]
+default_class_idx = class_options.index(inferred_class) if inferred_class in class_options else 2
+
+selected_class = st.sidebar.selectbox(
+    "Verify Aircraft Class (Configures Safety Ratios and Space)",
+    options=class_options,
+    index=default_class_idx,
+    help="Confines optimizer search boundaries to safe, physical limits derived from Betaflight presets."
+)
+st.sidebar.caption(f"🛡️ Safety: Enforcing P:D ratio `{CLASS_PROFILES[selected_class]['pd_ratio']}` and P:I ratio `{CLASS_PROFILES[selected_class]['pi_ratio']}` to protect flight hardware.")
 
 # Load and show metadata for selected logs in sidebar
 st.sidebar.subheader("Log Metadata")
@@ -436,182 +450,373 @@ if is_ground_or_water:
 else:
     active_axes = [PIDAxis.ROLL, PIDAxis.PITCH, PIDAxis.YAW]
 
-# Active layout tabs at the top of the page
-tab_time, tab_spectral, tab_step, tab_filter, tab_optimizer, tab_3d, tab_tuner, tab_advanced, tab_presets = st.tabs([
-    "Time Domain Analysis", 
-    "Spectral & Noise Analysis", 
-    "Step Response & Tuning Safety", 
+
+# ----------------- Shared step-response / PID helpers -----------------
+# Default per-axis PID gains used when a log header omits them.
+_DEFAULT_AXIS_GAINS = {
+    "roll":  {"P": 45.0, "I": 50.0, "D": 40.0, "FF": 0.0},
+    "pitch": {"P": 47.0, "I": 52.0, "D": 42.0, "FF": 0.0},
+    "yaw":   {"P": 50.0, "I": 45.0, "D": 20.0, "FF": 0.0},
+}
+
+
+def extract_axis_gain(props_dict, target_axis, gain_type, default_val):
+    """Robustly extract one P/I/D/FF gain across Betaflight / INAV header formats.
+
+    Handles ``p_roll`` / ``roll_p`` / ``P roll`` / ``p[roll]`` / ``pid_p_roll``
+    single keys and the combined ``rollPID`` = ``"45,50,40[,ff]"`` CSV form.
+    """
+    target_axis = target_axis.lower()
+    gain_type = gain_type.lower()
+    candidates = [
+        f"{gain_type}_{target_axis}",
+        f"{target_axis}_{gain_type}",
+        f"{gain_type} {target_axis}",
+        f"{target_axis} {gain_type}",
+        f"{gain_type}[{target_axis}]",
+        f"pid_{gain_type}_{target_axis}",
+    ]
+    for k, v in props_dict.items():
+        k_clean = k.lower().replace("-", "_").strip()
+        if k_clean in candidates:
+            try:
+                return float(v)
+            except Exception:
+                pass
+    combined_key = f"{target_axis}pid"
+    for k, v in props_dict.items():
+        if k.lower().replace("_", "").replace("-", "").strip() == combined_key:
+            try:
+                parts = [float(x.strip()) for x in str(v).split(",") if x.strip()]
+                idx = {"p": 0, "i": 1, "d": 2, "f": 3}.get(gain_type)
+                if idx is not None and len(parts) > idx:
+                    return parts[idx]
+            except Exception:
+                pass
+    return default_val
+
+
+def parse_axis_pids(props_dict, axis_str):
+    """Return ``{"P","I","D","FF"}`` for one axis, falling back to class defaults."""
+    axis_str = axis_str.lower()
+    defaults = _DEFAULT_AXIS_GAINS.get(axis_str, _DEFAULT_AXIS_GAINS["roll"])
+    return {
+        "P": extract_axis_gain(props_dict, axis_str, "p", defaults["P"]),
+        "I": extract_axis_gain(props_dict, axis_str, "i", defaults["I"]),
+        "D": extract_axis_gain(props_dict, axis_str, "d", defaults["D"]),
+        "FF": extract_axis_gain(props_dict, axis_str, "f", defaults["FF"]),
+    }
+
+
+def log_raw_properties(log_name):
+    """``raw_properties`` dict for a loaded log name (empty dict if absent)."""
+    headers = st.session_state["loaded_headers"].get(log_name, {})
+    return headers.get("raw_properties", {}) if headers else {}
+
+
+def header_lookup(props, keys, default=None, as_str=False):
+    """Case-/separator-insensitive lookup of the first matching key in a header dict.
+
+    Replaces the per-tab ``get_hdr_float`` / ``get_prop_str`` / ``get_hdr_opt_*``
+    closures. ``keys`` is tried in order; ``-`` and ``_`` are treated alike.
+    With ``as_str`` the raw value is returned upper-cased and stripped, otherwise
+    it is coerced to ``float``. ``default`` is returned when nothing matches.
+    """
+    norm = lambda s: str(s).lower().replace("-", "_").strip()
+    wanted = {norm(k) for k in keys}
+    for pk, pv in props.items():
+        if norm(pk) in wanted:
+            if as_str:
+                return str(pv).upper().strip()
+            try:
+                return float(pv)
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
+# --- Cached heavy compute -------------------------------------------------------
+# These wrap the expensive signal-processing calls so repeated reruns (a slider
+# nudge in any tab) reuse results instead of recomputing FFTs. Keyed on the raw
+# arrays, which are static for a loaded log.
+
+@st.cache_data(show_spinner=False)
+def _cached_wiener_step(setpoint, gyro, micros, snr_ratio):
+    fs = int(calculate_fs(np.median(np.diff(micros))))
+    step, t_ms = estimate_step_response_wiener(setpoint, gyro, fs=fs, snr_ratio=float(snr_ratio))
+    return step, t_ms, fs
+
+
+@st.cache_data(show_spinner=False)
+def _cached_physical_plant(setpoint, gyro, fs, firmware, p, i, d, ff):
+    return extract_physical_plant(
+        setpoint=setpoint, gyro=gyro,
+        current_pids={"P": p, "I": i, "D": d, "FF": ff},
+        fs=fs, firmware=firmware,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _cached_spectrogram_100(throttle, gyro, fs, max_freq):
+    return compute_spectrogram_100_bins(throttle, gyro, fs=fs, max_freq=max_freq)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_welch(sig, fs, nperseg):
+    return welch(sig, fs=fs, nperseg=nperseg)
+
+
+def compute_log_step_response(log_data, axis_str, snr_ratio):
+    """Wiener step-response estimate + metrics for one log/axis.
+
+    Returns ``(step, t_ms, metrics, fs)``.
+    """
+    step, t_ms, fs = _cached_wiener_step(
+        log_data[f"setpoint_{axis_str}"], log_data[f"gyro_{axis_str}"],
+        log_data["microseconds"], snr_ratio,
+    )
+    return step, t_ms, compute_metrics(step, t_ms), fs
+
+
+def axis_signals(log_data, axis_str):
+    """``(setpoint, gyro, fs)`` for one log/axis."""
+    fs = int(calculate_fs(np.median(np.diff(log_data["microseconds"]))))
+    return log_data[f"setpoint_{axis_str}"], log_data[f"gyro_{axis_str}"], fs
+
+
+def numeric_diff_table(pairs, col_param, col_a, col_b, delta_label="Delta"):
+    """Comparison DataFrame for ``(name, a, b)`` triples: signed delta + status badge.
+
+    Numeric values get a ``b - a`` delta and a magnitude badge; non-numeric values
+    (raw CLI strings) fall back to a string-equality "Changed" flag.
+    """
+    rows = []
+    for name, va, vb in pairs:
+        try:
+            d = float(vb) - float(va)
+            badge = "🟢 Identical" if abs(d) < 1e-4 else ("🔴 Large Delta" if abs(d) > 10.0 else "🟡 Moderate Delta")
+            rows.append({
+                col_param: name,
+                col_a: f"{float(va):.2f}",
+                col_b: f"{float(vb):.2f}",
+                delta_label: f"+{d:.2f}" if d > 0 else f"{d:.2f}",
+                "Status": badge,
+            })
+        except (TypeError, ValueError):
+            same = str(va).strip() == str(vb).strip()
+            rows.append({
+                col_param: name,
+                col_a: str(va),
+                col_b: str(vb),
+                delta_label: "—",
+                "Status": "🟢 Identical" if same else "🟡 Changed",
+            })
+    return pd.DataFrame(rows)
+
+
+def multi_log_columns(n, max_cols=3):
+    """Column layout for per-log small multiples, capped so charts stay readable.
+
+    Returns a flat list of ``n`` column containers (wrapping onto multiple rows
+    when ``n > max_cols``).
+    """
+    cols = []
+    remaining = n
+    while remaining > 0:
+        row = st.columns(min(remaining, max_cols))
+        cols.extend(row)
+        remaining -= len(row)
+    return cols
+
+
+def render_smart_tune_report(recs):
+    """Render a SmartTune recommendation list (status glyph + message + action)."""
+    for rec in recs:
+        status_color = "🔴" if rec["status"] == "CRITICAL" else ("🟡" if rec["status"] == "WARNING" else "🟢")
+        st.markdown(f"**{status_color} {rec['axis_label']}**")
+        st.write(rec["msg"])
+        st.info(f"👉 **Suggested Action:** {rec['action']}")
+        st.markdown("---")
+
+
+# Active layout tabs at the top of the page. Each tab body is an st.fragment
+# (defined below and called here) so a widget interaction reruns only its own
+# tab instead of the whole script. 3D Topography lives as a sub-tab of Time
+# Domain; Step Response & Tuning holds the Log Analysis / Simulator sub-tabs.
+tab_time, tab_spectral, tab_tuning, tab_filter, tab_optimizer, tab_advanced, tab_presets = st.tabs([
+    "Time Domain & Topography",
+    "Spectral & Noise Analysis",
+    "Step Response & Tuning",
     "Filter Stack & Latency Summary",
     "Filter Optimizer",
-    "3D Flight Topography",
-    "Tuning Simulator",
     "Advanced Diagnostics",
     "Preset Advisor"
 ])
 
-# ----------------- TAB 1: Time Domain Analysis -----------------
-with tab_time:
-    for axis in active_axes:
-        axis_str = axis.value
-        axis_title = axis_str.capitalize()
-        is_expanded = axis != PIDAxis.YAW
-        
-        with st.expander(f"{axis_title} Axis", expanded=is_expanded):
-            cols_td = st.columns(len(selected_log_names))
-            for idx, log_name in enumerate(selected_log_names):
-                with cols_td[idx]:
-                    st.subheader(f"Time-Domain - {log_name}")
-                    log_data = st.session_state["loaded_logs"][log_name]
-                    t_sec = log_data["microseconds"] / 1e6
-                    
-                    gyro_col = f"gyro_{axis_str}"
-                    setpoint_col = f"setpoint_{axis_str}"
-                    p_col = f"pid_p_{axis_str}"
-                    i_col = f"pid_i_{axis_str}"
-                    d_col = f"pid_d_{axis_str}"
-                    f_col = f"pid_f_{axis_str}"
-                    
-                    fig_td = go.Figure()
-                    fig_td.add_trace(go.Scatter(x=t_sec, y=log_data[setpoint_col], name="Setpoint", line=dict(color="#00bcd4")))
-                    fig_td.add_trace(go.Scatter(x=t_sec, y=log_data[gyro_col], name="Gyro", line=dict(color="#ff9800")))
-                    fig_td.update_layout(template="plotly_dark", xaxis_title="Time (s)", yaxis_title="Rate (deg/s)", height=320)
-                    st.plotly_chart(fig_td, width='stretch', key=f"chart_td_{axis_str}_{idx}")
-                    
-                    st.subheader(f"PID Contributions - {log_name}")
-                    fig_pid = go.Figure()
-                    fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[p_col], name="P", line=dict(color="#e91e63")))
-                    fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[i_col], name="I", line=dict(color="#9c27b0")))
-                    fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[d_col], name="D", line=dict(color="#4caf50")))
-                    if f_col in log_data:
-                        fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[f_col], name="FF", line=dict(color="#2196f3")))
-                    fig_pid.update_layout(template="plotly_dark", xaxis_title="Time (s)", yaxis_title="PID Sum", height=250)
-                    st.plotly_chart(fig_pid, width='stretch', key=f"chart_pid_{axis_str}_{idx}")
+def _axis_subtabs():
+    """Nested one-tab-per-axis container list, replacing the old expander stacks."""
+    labels = [a.value.capitalize() for a in active_axes]
+    return list(zip(active_axes, st.tabs(labels)))
+
+
+def _snr():
+    """Current Wiener SNR value (session-state backed, safe on fragment reruns)."""
+    return st.session_state.get("wiener_snr", 30)
+
+
+# ----------------- TAB 1: Time Domain & Topography -----------------
+@st.fragment
+def _render_time_domain():
+    sub_series, sub_topo = st.tabs(["Time Series", "3D Topography"])
+
+    with sub_series:
+        for axis, axtab in _axis_subtabs():
+            axis_str = axis.value
+            with axtab:
+                cols_td = multi_log_columns(len(selected_log_names))
+                for idx, log_name in enumerate(selected_log_names):
+                    with cols_td[idx]:
+                        st.markdown(f"**{log_name}**")
+                        log_data = st.session_state["loaded_logs"][log_name]
+                        t_sec = log_data["microseconds"] / 1e6
+
+                        gyro_col = f"gyro_{axis_str}"
+                        setpoint_col = f"setpoint_{axis_str}"
+                        p_col = f"pid_p_{axis_str}"
+                        i_col = f"pid_i_{axis_str}"
+                        d_col = f"pid_d_{axis_str}"
+                        f_col = f"pid_f_{axis_str}"
+
+                        fig_td = go.Figure()
+                        fig_td.add_trace(go.Scatter(x=t_sec, y=log_data[setpoint_col], name="Setpoint", line=dict(color="#00bcd4")))
+                        fig_td.add_trace(go.Scatter(x=t_sec, y=log_data[gyro_col], name="Gyro", line=dict(color="#ff9800")))
+                        fig_td.update_layout(template="plotly_dark", xaxis_title="Time (s)", yaxis_title="Rate (deg/s)", height=320, title="Setpoint vs Gyro")
+                        st.plotly_chart(fig_td, width='stretch', key=f"chart_td_{axis_str}_{idx}")
+
+                        fig_pid = go.Figure()
+                        fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[p_col], name="P", line=dict(color="#e91e63")))
+                        fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[i_col], name="I", line=dict(color="#9c27b0")))
+                        fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[d_col], name="D", line=dict(color="#4caf50")))
+                        if f_col in log_data:
+                            fig_pid.add_trace(go.Scatter(x=t_sec, y=log_data[f_col], name="FF", line=dict(color="#2196f3")))
+                        fig_pid.update_layout(template="plotly_dark", xaxis_title="Time (s)", yaxis_title="PID Sum", height=250, title="PID Term Contributions")
+                        st.plotly_chart(fig_pid, width='stretch', key=f"chart_pid_{axis_str}_{idx}")
+
+    with sub_topo:
+        st.caption("WebGL scatter mapping stick command deflections against gyro response.")
+        for axis, axtab in _axis_subtabs():
+            axis_str = axis.value
+            with axtab:
+                cols_3d = multi_log_columns(len(selected_log_names))
+                for idx, log_name in enumerate(selected_log_names):
+                    with cols_3d[idx]:
+                        st.markdown(f"**{log_name}**")
+                        log_data = st.session_state["loaded_logs"][log_name]
+                        step = max(1, len(log_data["throttle"]) // 1500)
+                        df_3d = pd.DataFrame({
+                            "Roll Stick": log_data["setpoint_roll"][::step],
+                            "Pitch Stick": log_data["setpoint_pitch"][::step],
+                            "Throttle": log_data["throttle"][::step] * 100,
+                            "Gyro Rate": log_data[f"gyro_{axis_str}"][::step],
+                        })
+                        fig_3d = px.scatter_3d(
+                            df_3d, x="Roll Stick", y="Pitch Stick", z="Throttle", color="Gyro Rate",
+                            color_continuous_scale="RdBu", title=f"Stick Input vs Response - {log_name}",
+                        )
+                        fig_3d.update_layout(template="plotly_dark", height=400)
+                        st.plotly_chart(fig_3d, width='stretch', key=f"chart_3d_{axis_str}_{idx}")
 
 # ----------------- TAB 2: Spectral & Noise Analysis -----------------
-with tab_spectral:
+@st.fragment
+def _render_spectral():
     # 1. Main Spectral Analyzer & Aliasing Check Panel
     with st.expander("Main Spectral Analyzer & Aliasing Check", expanded=True):
         st.subheader("Raw (gyroADC) vs. Filtered (gyroData) PSD Comparison")
-        
-        # Checkbox for zooming
+
         zoom_sub_100hz = st.checkbox("Sub-100Hz Zoom (0-100Hz)", value=False, key="sub_100hz_zoom")
-        
+
         # Load simulated or session-state active filter settings for Roll axis as reference
         lpf1_type_ref = st.session_state.get("sim_lpf1_type_roll", "PT1")
         lpf1_cut_ref = st.session_state.get("sim_lpf1_cut_roll", 150.0)
         lpf2_type_ref = st.session_state.get("sim_lpf2_type_roll", "Biquad")
         lpf2_cut_ref = st.session_state.get("sim_lpf2_cut_roll", 100.0)
-        
-        cols_specs_global = st.columns(len(selected_log_names))
+
+        cols_specs_global = multi_log_columns(len(selected_log_names), max_cols=2)
         for idx, log_name in enumerate(selected_log_names):
             with cols_specs_global[idx]:
                 st.markdown(f"### {log_name}")
                 log_data = st.session_state["loaded_logs"][log_name]
                 log_headers = st.session_state["loaded_headers"].get(log_name, {})
-                
-                diff_t = np.diff(log_data["microseconds"])
-                median_dt = np.median(diff_t)
-                fs = calculate_fs(median_dt)
-                
+                fs = calculate_fs(np.median(np.diff(log_data["microseconds"])))
                 log_props = log_headers.get("raw_properties", log_headers) if isinstance(log_headers, dict) else {}
-                
-                def get_hdr_float(keys, default_val):
-                    for k in keys:
-                        for pk, pv in log_props.items():
-                            if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
-                                try:
-                                    return float(pv)
-                                except Exception:
-                                    pass
-                    return default_val
-
-                def get_hdr_str(keys, default_val):
-                    for k in keys:
-                        for pk, pv in log_props.items():
-                            if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
-                                return str(pv).upper().strip()
-                    return default_val
 
                 # Read actual filter parameters from this specific log's headers
-                log_lpf1_cut = get_hdr_float(["gyro_lpf1_static_hz", "gyro_lowpass_hz", "gyro_lpf1_min_hz", "gyro_roll_lowpass_hz"], lpf1_cut_ref)
-                log_lpf1_type = get_hdr_str(["gyro_lpf1_type", "gyro_lowpass_type", "gyro_roll_lpf1_type"], lpf1_type_ref)
-                log_lpf2_cut = get_hdr_float(["gyro_lpf2_static_hz", "gyro_lowpass2_hz", "gyro_roll_lowpass2_hz"], lpf2_cut_ref)
-                log_lpf2_type = get_hdr_str(["gyro_lpf2_type", "gyro_lowpass2_type", "gyro_roll_lpf2_type"], lpf2_type_ref)
-                
-                # Perform Diagnostics with exact log-specific filter properties
-                diag_cols = st.columns([1, 1])
-                with diag_cols[0]:
-                    run_aliasing_and_latency_diagnostics(
-                        log_headers,
-                        0.0, # Do not force simulated static notch over real flight data
-                        log_lpf1_cut, log_lpf2_cut,
-                        log_lpf1_type, log_lpf2_type
-                    )
-                
-                # Generate dataset and plot
+                log_lpf1_cut = header_lookup(log_props, ["gyro_lpf1_static_hz", "gyro_lowpass_hz", "gyro_lpf1_min_hz", "gyro_roll_lowpass_hz"], lpf1_cut_ref)
+                log_lpf1_type = header_lookup(log_props, ["gyro_lpf1_type", "gyro_lowpass_type", "gyro_roll_lpf1_type"], lpf1_type_ref, as_str=True)
+                log_lpf2_cut = header_lookup(log_props, ["gyro_lpf2_static_hz", "gyro_lowpass2_hz", "gyro_roll_lowpass2_hz"], lpf2_cut_ref)
+                log_lpf2_type = header_lookup(log_props, ["gyro_lpf2_type", "gyro_lowpass2_type", "gyro_roll_lpf2_type"], lpf2_type_ref, as_str=True)
+
+                run_aliasing_and_latency_diagnostics(
+                    log_headers,
+                    0.0,  # Do not force simulated static notch over real flight data
+                    log_lpf1_cut, log_lpf2_cut,
+                    log_lpf1_type, log_lpf2_type,
+                )
+
                 dataset = get_gyro_dataset(log_data, fs, lpf1_cut_ref, lpf2_cut_ref, lpf1_type_ref, lpf2_type_ref)
                 fig_psd = render_matplotlib_psd_grid(dataset, fs, zoom_sub_100hz)
                 st.pyplot(fig_psd)
 
-    # 2. Spectrograms & Motor Vibration collapsible axes below
-    for axis in active_axes:
+    # 2. Spectrograms & Motor Vibration, one sub-tab per axis
+    for axis, axtab in _axis_subtabs():
         axis_str = axis.value
-        axis_title = axis_str.capitalize()
-        is_expanded = axis != PIDAxis.YAW
-        
-        with st.expander(f"{axis_title} Axis Detail", expanded=is_expanded):
-            # Resolution Math & Max Freq selector
-            col_max_f, col_palette, col_trace_mode = st.columns(3)
+        with axtab:
+            col_max_f, col_palette, col_trace_mode, col_contrast = st.columns(4)
             with col_max_f:
                 max_freq_spec = st.slider("Max Spectrogram Frequency (Hz)", 100, 1000, 500, step=50, key=f"max_freq_spec_{axis_str}")
             with col_palette:
                 heatmap_palette = st.selectbox(
-                    "Heatmap Palette", 
-                    ["Viridis", "Plasma", "Inferno", "Magma", "Cividis", "Hot", "Jet", "Rainbow"], 
-                    index=5, 
-                    key=f"colorscale_{axis_str}"
+                    "Heatmap Palette",
+                    ["Viridis", "Plasma", "Inferno", "Magma", "Cividis", "Hot", "Jet", "Rainbow"],
+                    index=5,
+                    key=f"colorscale_{axis_str}",
                 )
             with col_trace_mode:
                 trace_contrast_mode = st.selectbox(
                     "Trace Contrast Mode",
                     ["Dark Traces", "Light Traces"],
                     index=1,
-                    key=f"trace_mode_{axis_str}"
+                    key=f"trace_mode_{axis_str}",
                 )
-            
+            with col_contrast:
+                z_contrast_max = st.slider("Spectrogram Contrast (dB Max)", -50, 50, 25, step=5, key=f"z_contrast_{axis_str}")
+
             sdft_res = calculate_sdft_resolution(max_freq_spec)
-            st.markdown(f"**SDFT Bin Resolution:** `{sdft_res:.2f} Hz` (computed from {max_freq_spec}Hz max frequency)")
-            
-            cols_spec = st.columns(len(selected_log_names))
+            st.caption(f"SDFT Bin Resolution: `{sdft_res:.2f} Hz` (from {max_freq_spec}Hz max frequency)")
+
+            cols_spec = multi_log_columns(len(selected_log_names), max_cols=2)
             for idx, log_name in enumerate(selected_log_names):
                 with cols_spec[idx]:
                     st.markdown(f"**{log_name}**")
                     log_data = st.session_state["loaded_logs"][log_name]
                     log_headers_entry = st.session_state["loaded_headers"].get(log_name, {})
                     raw_props_entry = log_headers_entry.get("raw_properties", {}) if log_headers_entry else {}
-                    
-                    diff_t = np.diff(log_data["microseconds"])
-                    median_dt = np.median(diff_t)
-                    fs = calculate_fs(median_dt)
-                    
+                    fs = calculate_fs(np.median(np.diff(log_data["microseconds"])))
+
                     gyro_col = f"gyro_{axis_str}"
                     throttle_col = "throttle"
-                    
+
                     if throttle_col in log_data and len(log_data[throttle_col]) > 0:
                         throttle_vals = log_data[throttle_col]
                     else:
                         throttle_vals = np.zeros_like(log_data[gyro_col])
-                        
+
                     if len(log_data[gyro_col]) > 100:
-                        # 100 discrete throttle bins
-                        freqs, throttle_bins, psd_spec = compute_spectrogram_100_bins(
-                            throttle_vals, log_data[gyro_col], fs=fs, max_freq=max_freq_spec
+                        freqs, throttle_bins, psd_spec = _cached_spectrogram_100(
+                            throttle_vals, log_data[gyro_col], fs, max_freq_spec
                         )
                         psd_db = 10 * np.log10(psd_spec + 1e-12)
-                        
-                        # Contrast slider
-                        z_contrast_max = st.slider("Spectrogram Contrast (dB Max)", -50, 50, 25, step=5, key=f"z_contrast_{axis_str}_{idx}")
-                        
+
                         fig_spec = go.Figure(data=go.Heatmap(
                             z=psd_db, x=freqs, y=throttle_bins * 100,
                             colorscale=heatmap_palette,
@@ -679,11 +884,10 @@ with tab_spectral:
                             ))
                         
                         fig_spec.update_layout(
-                            template="plotly_dark", 
-                            xaxis_title="Frequency (Hz)", 
-                            yaxis_title="Throttle (%)", 
-                            width=1200,
-                            height=1200,
+                            template="plotly_dark",
+                            xaxis_title="Frequency (Hz)",
+                            yaxis_title="Throttle (%)",
+                            height=520,
                             xaxis_range=[10, max_freq_spec],
                             legend=dict(
                                 orientation="h",
@@ -708,16 +912,13 @@ with tab_spectral:
 
             st.markdown("---")
             st.subheader("Motor Noise & Mechanical Diagnostics")
-            cols_noise = st.columns(len(selected_log_names))
+            cols_noise = multi_log_columns(len(selected_log_names), max_cols=2)
             for idx, log_name in enumerate(selected_log_names):
                 with cols_noise[idx]:
                     st.markdown(f"**{log_name}**")
                     log_data = st.session_state["loaded_logs"][log_name]
-                    
-                    diff_t = np.diff(log_data["microseconds"])
-                    median_dt = np.median(diff_t)
-                    fs = calculate_fs(median_dt)
-                    
+                    fs = calculate_fs(np.median(np.diff(log_data["microseconds"])))
+
                     motor_signals = np.vstack([
                         log_data["motor_0"],
                         log_data["motor_1"],
@@ -738,58 +939,30 @@ with tab_spectral:
                         key_suffix=f"{axis_str}_{idx}"
                     )
 
-# ----------------- TAB 2: Step Response & Tuning Safety -----------------
-with tab_step:
-    for axis in active_axes:
+# ----------------- TAB 3: Step Response & Tuning -> "Log Analysis" sub-tab -----------------
+@st.fragment
+def _render_log_analysis():
+    for axis, axtab in _axis_subtabs():
         axis_str = axis.value
         axis_title = axis_str.capitalize()
-        is_expanded = axis != PIDAxis.YAW
-        
-        with st.expander(f"{axis_title} Axis", expanded=is_expanded):
+
+        with axtab:
             col_step_left, col_step_right = st.columns([2, 1])
-            
+
             comparison_metrics = []
-            
+
             with col_step_left:
                 fig_step = go.Figure()
-                
+
                 colors = ["#4caf50", "#2196f3", "#ff9800", "#e91e63", "#9c27b0"]
                 for idx, log_name in enumerate(selected_log_names):
                     log_data = st.session_state["loaded_logs"][log_name]
-                    headers = st.session_state["loaded_headers"].get(log_name, {})
-                    props = headers.get("raw_properties", {}) if headers else {}
-                    
-                    diff_t = np.diff(log_data["microseconds"])
-                    median_dt = np.median(diff_t)
-                    fs = calculate_fs(median_dt)
-                    
-                    gyro_col = f"gyro_{axis_str}"
-                    setpoint_col = f"setpoint_{axis_str}"
-                    
-                    # Mathematical dispatch based on firmware
-                    if st.session_state.current_firmware == "INAV":
-                        raw_p = float(props.get(f"p_{axis_str}", 45.0))
-                        raw_i = float(props.get(f"i_{axis_str}", 50.0))
-                        raw_d = float(props.get(f"d_{axis_str}", 40.0))
-                        raw_ff = float(props.get(f"f_{axis_str}", 0.0))
-                        
-                        plat_mode = "FIXED_WING" if sim_inav_fixed_wing else st.session_state.current_platform
-                        scaled_pids = INAVPiffController.scale_inav_pids(raw_p, raw_i, raw_d, raw_ff, platform=plat_mode)
-                        G_plant, freqs = INAVPiffController.piff_wiener_deconvolution(
-                            log_data[setpoint_col], log_data[gyro_col], scaled_pids, fs=int(fs), platform=plat_mode
-                        )
-                        # Estimate step response
-                        step_resp, t_resp_ms = estimate_step_response_wiener(
-                            log_data[setpoint_col], log_data[gyro_col], fs=int(fs), snr_ratio=float(snr_slider)
-                        )
-                    else:
-                        step_resp, t_resp_ms = estimate_step_response_wiener(
-                            log_data[setpoint_col], log_data[gyro_col], fs=int(fs), snr_ratio=float(snr_slider)
-                        )
-                        
-                    metrics = compute_metrics(step_resp, t_resp_ms)
+
+                    step_resp, t_resp_ms, metrics, _fs = compute_log_step_response(
+                        log_data, axis_str, _snr()
+                    )
                     comparison_metrics.append((log_name, metrics))
-                    
+
                     color = colors[idx % len(colors)]
                     fig_step.add_trace(go.Scatter(x=t_resp_ms, y=step_resp, name=log_name, line=dict(color=color, width=3)))
                 
@@ -825,51 +998,9 @@ with tab_step:
             
             rows_pid = []
             for log_name in selected_log_names:
-                headers = st.session_state["loaded_headers"].get(log_name, {})
-                properties = headers.get("raw_properties", {}) if headers else {}
-                
-                # Retrieve parsed gains based on active axis using robust pattern matching
-                def extract_gain(props_dict, target_axis, gain_type, default_val):
-                    target_axis = target_axis.lower()
-                    gain_type = gain_type.lower()
-                    candidates = [
-                        f"{gain_type}_{target_axis}",
-                        f"{target_axis}_{gain_type}",
-                        f"{gain_type} {target_axis}",
-                        f"{target_axis} {gain_type}",
-                        f"{gain_type}[{target_axis}]",
-                        f"pid_{gain_type}_{target_axis}"
-                    ]
-                    for k, v in props_dict.items():
-                        k_clean = k.lower().replace("-", "_").strip()
-                        if k_clean in candidates:
-                            try:
-                                return float(v)
-                            except Exception:
-                                pass
-                    # Check for combined format like "rollPID: 45,50,40"
-                    combined_key = f"{target_axis}pid"
-                    for k, v in props_dict.items():
-                        if k.lower().replace("_", "").replace("-", "").strip() == combined_key:
-                            try:
-                                parts = [float(x.strip()) for x in str(v).split(",") if x.strip()]
-                                if gain_type == "p" and len(parts) >= 1:
-                                    return parts[0]
-                                elif gain_type == "i" and len(parts) >= 2:
-                                    return parts[1]
-                                elif gain_type == "d" and len(parts) >= 3:
-                                    return parts[2]
-                                elif gain_type == "f" and len(parts) >= 4:
-                                    return parts[3]
-                            except Exception:
-                                pass
-                    return default_val
+                pids = parse_axis_pids(log_raw_properties(log_name), axis_str)
+                p_val, i_val, d_val, ff_val = pids["P"], pids["I"], pids["D"], pids["FF"]
 
-                p_val = extract_gain(properties, axis_str, "p", 45.0 if axis_str == "roll" else (47.0 if axis_str == "pitch" else 50.0))
-                i_val = extract_gain(properties, axis_str, "i", 50.0 if axis_str == "roll" else (52.0 if axis_str == "pitch" else 45.0))
-                d_val = extract_gain(properties, axis_str, "d", 40.0 if axis_str == "roll" else (42.0 if axis_str == "pitch" else 20.0))
-                ff_val = extract_gain(properties, axis_str, "f", 0.0)
-                        
                 pi_ratio = p_val / i_val if i_val != 0 else 0.0
                 pd_ratio = p_val / d_val if d_val != 0 else 0.0
                 id_ratio = i_val / d_val if d_val != 0 else 0.0
@@ -891,14 +1022,7 @@ with tab_step:
             st.markdown("---")
             st.subheader(f"🤖 SmartTune Automated Diagnostics ({axis_title} Axis)")
             for log_name, metrics in comparison_metrics:
-                headers = st.session_state["loaded_headers"].get(log_name, {})
-                properties = headers.get("raw_properties", {}) if headers else {}
-                
-                p_v = extract_gain(properties, axis_str, "p", 45.0 if axis_str == "roll" else (47.0 if axis_str == "pitch" else 50.0))
-                i_v = extract_gain(properties, axis_str, "i", 50.0 if axis_str == "roll" else (52.0 if axis_str == "pitch" else 45.0))
-                d_v = extract_gain(properties, axis_str, "d", 40.0 if axis_str == "roll" else (42.0 if axis_str == "pitch" else 20.0))
-                ff_v = extract_gain(properties, axis_str, "f", 0.0)
-                active_pids = {"P": p_v, "I": i_v, "D": d_v, "FF": ff_v}
+                active_pids = parse_axis_pids(log_raw_properties(log_name), axis_str)
 
                 recs = generate_smart_tuning_report(
                     metrics=metrics,
@@ -908,46 +1032,28 @@ with tab_step:
                 )
 
                 st.markdown(f"#### 📄 Flight Log: `{log_name}`")
-                for rec in recs:
-                    status_color = "🔴" if rec["status"] == "CRITICAL" else ("🟡" if rec["status"] == "WARNING" else "🟢")
-                    st.markdown(f"**{status_color} {rec['axis_label']}**")
-                    st.write(rec["msg"])
-                    st.info(f"👉 **Suggested Action:** {rec['action']}")
-                st.markdown("---")
+                render_smart_tune_report(recs)
 
-# ----------------- TAB 3: Filter Stack & Latency Summary -----------------
-with tab_filter:
-    for axis in active_axes:
+# ----------------- TAB 4: Filter Stack & Latency Summary -----------------
+@st.fragment
+def _render_filter_stack():
+    for axis, axtab in _axis_subtabs():
         axis_str = axis.value
-        axis_title = axis_str.capitalize()
-        is_expanded = axis != PIDAxis.YAW
-        
-        with st.expander(f"{axis_title} Axis", expanded=is_expanded):
+
+        with axtab:
             # Parse filter settings directly from the first loaded flight log headers
-            headers = st.session_state["loaded_headers"].get(first_log_name, {})
-            props = headers.get("raw_properties", headers) if isinstance(headers, dict) else {}
+            props = log_raw_properties(first_log_name)
 
             def get_prop_val(keys, default_v):
-                for k in keys:
-                    for pk, pv in props.items():
-                        if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
-                            try:
-                                return float(pv)
-                            except Exception:
-                                pass
-                return default_v
+                return header_lookup(props, keys, default_v)
 
             def get_prop_str(keys, default_s):
-                for k in keys:
-                    for pk, pv in props.items():
-                        if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
-                            return str(pv).upper().strip()
-                return default_s
+                return header_lookup(props, keys, default_s, as_str=True)
 
             # Extract Gyro Lowpass 1
             raw_lpf1_type = get_prop_str([f"gyro_lpf1_type", f"gyro_lowpass_type", f"gyro_{axis_str}_lpf1_type"], "PT1")
             raw_lpf1_hz = get_prop_val([f"gyro_lpf1_static_hz", f"gyro_lowpass_hz", f"gyro_lpf1_min_hz", f"gyro_{axis_str}_lowpass_hz"], 150.0)
-            
+
             # Extract Gyro Lowpass 2
             raw_lpf2_type = get_prop_str([f"gyro_lpf2_type", f"gyro_lowpass2_type", f"gyro_{axis_str}_lpf2_type"], "BIQUAD")
             raw_lpf2_hz = get_prop_val([f"gyro_lpf2_static_hz", f"gyro_lowpass2_hz", f"gyro_{axis_str}_lowpass2_hz"], 100.0)
@@ -961,8 +1067,8 @@ with tab_filter:
             lpf2_idx = 0 if "PT1" in raw_lpf2_type else (1 if "PT2" in raw_lpf2_type else 2)
 
             st.subheader(f"Interactive Filter Stack Simulator ({first_log_name})")
-            
-            col_lpf1, col_lpf2, col_dyn = st.columns(3)
+
+            col_lpf1, col_lpf2, col_dyn, col_res = st.columns(4)
 
             # Interactive controls initialized from parsed flight log parameters
             with col_lpf1:
@@ -977,6 +1083,14 @@ with tab_filter:
                 st.markdown("**Dynamic Notch**")
                 dyn_notch_f = st.slider("Notch Center (Hz)", 50, 500, int(np.clip(raw_dyn_min_hz, 50, 500)), step=5, key=f"sim_dyn_f_{axis_str}")
                 dyn_notch_q = st.slider("Notch Q-Factor (100x)", 50, 500, int(np.clip(raw_dyn_q, 50, 500)), step=5, key=f"sim_dyn_q_{axis_str}")
+            with col_res:
+                st.markdown("**Diagnostics Target**")
+                res_freq_sel = st.number_input(
+                    "Frame Resonance (Hz)",
+                    min_value=10.0, max_value=500.0, value=230.0, step=5.0,
+                    key=f"sim_target_res_f_{axis_str}",
+                    help="Frequency at which the latency / attenuation diagnostics below are evaluated.",
+                )
                 
             # Build filters
             sim_stack = []
@@ -1076,15 +1190,8 @@ with tab_filter:
                 )
                 st.plotly_chart(fig_filt_delay, width='stretch', key=f"chart_filt_delay_{axis_str}")
                 
-            st.subheader("Filter Latency & Performance Diagnostics")
-            
-            # Target resonance input selection
-            res_freq_sel = st.number_input(
-                "Target Frame Resonance Frequency (Hz)",
-                min_value=10.0, max_value=500.0, value=230.0, step=5.0,
-                key=f"sim_target_res_f_{axis_str}"
-            )
-            
+            st.subheader(f"Filter Latency & Performance Diagnostics (@ {res_freq_sel:.0f} Hz)")
+
             _, _, _, res_metrics_sim = compute_stack_latency_summary_discrete(
                 sim_stack, fs=fs_baseline, resonance_f=res_freq_sel
             )
@@ -1120,8 +1227,9 @@ with tab_filter:
                 f"**Stack Attenuation at {res_freq_sel}Hz:** `{res_metrics_sim['magnitude_db']:.1f} dB`"
             )
 
-# ----------------- TAB: Filter Optimizer -----------------
-with tab_optimizer:
+# ----------------- TAB 5: Filter Optimizer -----------------
+@st.fragment
+def _render_filter_optimizer():
     st.subheader("Interactive Filter Optimizer & Noise Rejection Studio")
     st.caption("Design, optimize, and simulate virtual gyro filter stacks against recorded flight vibration.")
 
@@ -1138,25 +1246,13 @@ with tab_optimizer:
         )
 
     # Extract filter settings from loaded flight log headers
-    first_headers_opt = st.session_state["loaded_headers"].get(first_log_name, {})
-    first_props_opt = first_headers_opt.get("raw_properties", first_headers_opt) if isinstance(first_headers_opt, dict) else {}
+    first_props_opt = log_raw_properties(first_log_name)
 
     def get_hdr_opt_float(keys, default_v):
-        for k in keys:
-            for pk, pv in first_props_opt.items():
-                if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
-                    try:
-                        return float(pv)
-                    except Exception:
-                        pass
-        return default_v
+        return header_lookup(first_props_opt, keys, default_v)
 
     def get_hdr_opt_str(keys, default_s):
-        for k in keys:
-            for pk, pv in first_props_opt.items():
-                if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
-                    return str(pv).upper().strip()
-        return default_s
+        return header_lookup(first_props_opt, keys, default_s, as_str=True)
 
     # Parse multipliers & filter cutoffs from active log
     raw_gyro_mult = get_hdr_opt_float(["simplified_gyro_filter_multiplier", "gyro_filter_multiplier"], 100.0)
@@ -1356,7 +1452,7 @@ with tab_optimizer:
         raw_gyro_data = first_log_raw[f"gyro_{opt_axis_key}"]
         
         # Find peak noise frequency above 100Hz from log
-        f_welch, pxx_welch = welch(raw_gyro_data, fs=fs_baseline, nperseg=min(len(raw_gyro_data), 1024))
+        f_welch, pxx_welch = _cached_welch(raw_gyro_data, fs_baseline, min(len(raw_gyro_data), 1024))
         mask_noise = f_welch >= 100.0
         if np.any(mask_noise):
             peak_noise_freq = f_welch[mask_noise][np.argmax(pxx_welch[mask_noise])]
@@ -1402,8 +1498,8 @@ with tab_optimizer:
         )
 
         # Compute PSD using scipy.signal.welch
-        f_raw, psd_raw = welch(raw_gyro_arr, fs=fs_baseline, nperseg=min(len(raw_gyro_arr), 2048))
-        f_test, psd_test = welch(filtered_test_sig, fs=fs_baseline, nperseg=min(len(filtered_test_sig), 2048))
+        f_raw, psd_raw = _cached_welch(raw_gyro_arr, fs_baseline, min(len(raw_gyro_arr), 2048))
+        f_test, psd_test = _cached_welch(filtered_test_sig, fs_baseline, min(len(filtered_test_sig), 2048))
 
         fig_test = go.Figure()
         fig_test.add_trace(go.Scatter(
@@ -1430,39 +1526,9 @@ with tab_optimizer:
         st.plotly_chart(fig_test, width='stretch', key=f"chart_test_signal_psd_{opt_axis_key}")
         st.success("Successfully applied virtual filter stack to telemetry signal in-memory!")
 
-# ----------------- TAB 4: 3D Flight Topography -----------------
-with tab_3d:
-    for axis in active_axes:
-        axis_str = axis.value
-        axis_title = axis_str.capitalize()
-        is_expanded = axis != PIDAxis.YAW
-        
-        with st.expander(f"{axis_title} Axis", expanded=is_expanded):
-            st.subheader("3D Flight Topography")
-            st.markdown("WebGL scatter plot mapping command deflections vs response.")
-            cols_3d = st.columns(len(selected_log_names))
-            for idx, log_name in enumerate(selected_log_names):
-                with cols_3d[idx]:
-                    st.markdown(f"**{log_name}**")
-                    log_data = st.session_state["loaded_logs"][log_name]
-                    
-                    step = max(1, len(log_data["throttle"]) // 1500)
-                    df_3d = pd.DataFrame({
-                        "Roll Stick": log_data["setpoint_roll"][::step],
-                        "Pitch Stick": log_data["setpoint_pitch"][::step],
-                        "Throttle": log_data["throttle"][::step] * 100,
-                        "Gyro Rate": log_data[f"gyro_{axis_str}"][::step]
-                    })
-                    
-                    fig_3d = px.scatter_3d(
-                        df_3d, x="Roll Stick", y="Pitch Stick", z="Throttle", color="Gyro Rate",
-                        color_continuous_scale="RdBu", title=f"Stick Input vs Response - {log_name}"
-                    )
-                    fig_3d.update_layout(template="plotly_dark", height=400)
-                    st.plotly_chart(fig_3d, width='stretch', key=f"chart_3d_{axis_str}_{idx}")
-
-# ----------------- TAB 7: Tuning Simulator -----------------
-with tab_tuner:
+# ----------------- TAB 3: Step Response & Tuning -> "Simulator" sub-tab -----------------
+@st.fragment
+def _render_simulator():
     st.subheader("Virtual Tuning Simulator & Digital Twin Engine")
     st.caption("Interactive closed-loop PID tuning sandbox with multi-log step response comparison, PID diffs, and algorithmic suggestions.")
 
@@ -1474,66 +1540,12 @@ with tab_tuner:
 
     # 1. Multi-Log PID Settings and Recommendations Header
     first_log_data = st.session_state["loaded_logs"][first_log_name]
-    first_headers = st.session_state["loaded_headers"].get(first_log_name, {})
-    first_props = first_headers.get("raw_properties", {}) if first_headers else {}
-
-    def parse_log_pid(props_dict, target_axis, gain_type, default_val):
-        """
-        Robustly extracts P, I, D, FF gains across Betaflight / INAV header property formats:
-        - "p_roll", "i_pitch", "d_yaw", "f_roll"
-        - "rollPID", "pitchPID", "yawPID" (CSV format "45,50,40")
-        - "P roll", "I roll", "D roll", "FF roll"
-        - "roll_p", "pitch_p", "yaw_p"
-        """
-        target_axis = target_axis.lower()
-        gain_type = gain_type.lower()
-
-        # Direct single key checks
-        candidates = [
-            f"{gain_type}_{target_axis}",
-            f"{target_axis}_{gain_type}",
-            f"{gain_type} {target_axis}",
-            f"{target_axis} {gain_type}",
-            f"{gain_type}[{target_axis}]",
-            f"pid_{gain_type}_{target_axis}"
-        ]
-        for k, v in props_dict.items():
-            k_clean = k.lower().replace("-", "_").strip()
-            if k_clean in candidates:
-                try:
-                    return float(v)
-                except Exception:
-                    pass
-
-        # Check for combined "rollPID", "pitchPID", "yawPID" format (e.g. "45,50,40")
-        combined_key = f"{target_axis}pid"
-        for k, v in props_dict.items():
-            if k.lower().replace("_", "").replace("-", "").strip() == combined_key:
-                try:
-                    parts = [float(x.strip()) for x in str(v).split(",") if x.strip()]
-                    if gain_type == "p" and len(parts) >= 1:
-                        return parts[0]
-                    elif gain_type == "i" and len(parts) >= 2:
-                        return parts[1]
-                    elif gain_type == "d" and len(parts) >= 3:
-                        return parts[2]
-                    elif gain_type == "f" and len(parts) >= 4:
-                        return parts[3]
-                except Exception:
-                    pass
-
-        return default_val
 
     # Parse PIDs across all selected logs
-    log_pids_map = {}
-    for l_name in selected_log_names:
-        l_headers = st.session_state["loaded_headers"].get(l_name, {})
-        l_props = l_headers.get("raw_properties", {}) if l_headers else {}
-        l_p = parse_log_pid(l_props, axis_key, "p", 45.0 if axis_key == "roll" else (47.0 if axis_key == "pitch" else 50.0))
-        l_i = parse_log_pid(l_props, axis_key, "i", 50.0 if axis_key == "roll" else (52.0 if axis_key == "pitch" else 45.0))
-        l_d = parse_log_pid(l_props, axis_key, "d", 40.0 if axis_key == "roll" else (42.0 if axis_key == "pitch" else 20.0))
-        l_ff = parse_log_pid(l_props, axis_key, "f", 0.0)
-        log_pids_map[l_name] = {"P": l_p, "I": l_i, "D": l_d, "FF": l_ff}
+    log_pids_map = {
+        l_name: parse_axis_pids(log_raw_properties(l_name), axis_key)
+        for l_name in selected_log_names
+    }
 
     base_pids = log_pids_map[first_log_name]
     base_p = base_pids["P"]
@@ -1542,12 +1554,9 @@ with tab_tuner:
     base_ff = base_pids["FF"]
 
     # Compute baseline step response to assess real overshoot & rise time
-    diff_t_base = np.diff(first_log_data["microseconds"])
-    fs_base = int(calculate_fs(np.median(diff_t_base)))
-    step_base, t_base_ms = estimate_step_response_wiener(
-        first_log_data[f"setpoint_{axis_key}"], first_log_data[f"gyro_{axis_key}"], fs=fs_base, snr_ratio=float(snr_slider)
+    step_base, t_base_ms, base_metrics, fs_base = compute_log_step_response(
+        first_log_data, axis_key, _snr()
     )
-    base_metrics = compute_metrics(step_base, t_base_ms)
 
     # Dynamic Suggestion Engine based on measured control loop performance:
     # If overshoot > 15%, increase D-term damping or scale down P
@@ -1609,13 +1618,10 @@ with tab_tuner:
         for l_name in selected_log_names:
             p_info = log_pids_map[l_name]
             l_data = st.session_state["loaded_logs"][l_name]
-            l_diff_t = np.diff(l_data["microseconds"])
-            l_fs = int(calculate_fs(np.median(l_diff_t)))
-            l_step, l_t_ms = estimate_step_response_wiener(
-                l_data[f"setpoint_{axis_key}"], l_data[f"gyro_{axis_key}"], fs=l_fs, snr_ratio=float(snr_slider)
+            l_step, l_t_ms, l_metrics, _l_fs = compute_log_step_response(
+                l_data, axis_key, _snr()
             )
-            l_metrics = compute_metrics(l_step, l_t_ms)
-            
+
             p_val = p_info["P"]
             i_val = p_info["I"]
             d_val = p_info["D"]
@@ -1633,8 +1639,115 @@ with tab_tuner:
             })
         st.dataframe(pd.DataFrame(diff_rows), width='stretch')
 
-    # 3. Interactive Virtual Tuning Simulator Controls
+    # 3. Interactive Virtual Tuning Simulator Controls & Swarm Auto-Tuner
     st.markdown("---")
+    with st.expander("🤖 Swarm-Based PID Auto-Tuner (Mealpy Global Optimizer)", expanded=True):
+        st.markdown(f"**Aircraft Class Constrained Space:** `{selected_class}` | **Enforced P:D Ratio:** `{CLASS_PROFILES[selected_class]['pd_ratio']}`")
+        col_opt_alg, col_opt_pop, col_opt_epoch, col_opt_btn = st.columns([2, 1, 1, 1.5])
+        with col_opt_alg:
+            opt_algorithm = st.selectbox(
+                "Optimization Algorithm",
+                options=[
+                    "Whale Optimization Algorithm (WOA)",
+                    "Grey Wolf Optimizer (GWO)",
+                    "Particle Swarm Optimization (PSO)",
+                    "Simulated Annealing (SA)"
+                ],
+                index=0,
+                key=f"swarm_alg_{axis_key}"
+            )
+        with col_opt_pop:
+            opt_pop = st.number_input("Swarm Size", min_value=10, max_value=60, value=25, step=5, key=f"swarm_pop_{axis_key}")
+        with col_opt_epoch:
+            opt_epochs = st.number_input("Epochs", min_value=5, max_value=50, value=20, step=5, key=f"swarm_epoch_{axis_key}")
+        with col_opt_btn:
+            st.write("")
+            st.write("")
+            run_swarm_btn = st.button("🚀 Run Swarm Optimization", key=f"run_swarm_btn_{axis_key}", width='stretch')
+
+        # Session state key for storing optimizer proposal
+        prop_key = f"proposed_swarm_pids_{axis_key}"
+        if prop_key not in st.session_state:
+            st.session_state[prop_key] = None
+
+        if run_swarm_btn:
+            with st.spinner(f"Running {opt_algorithm} over {selected_class} flight envelope..."):
+                from pidcts.core.optimizer import run_pid_swarm_optimization
+                # Extract physical plant
+                diff_t_opt = np.diff(first_log_data["microseconds"])
+                fs_opt = int(calculate_fs(np.median(diff_t_opt)))
+                G_plant_opt, freqs_opt = extract_physical_plant(
+                    setpoint=first_log_data[f"setpoint_{axis_key}"],
+                    gyro=first_log_data[f"gyro_{axis_key}"],
+                    current_pids=base_pids,
+                    fs=fs_opt,
+                    firmware="INAV" if is_inav else "BETAFLIGHT"
+                )
+                
+                opt_res = run_pid_swarm_optimization(
+                    g_plant=G_plant_opt,
+                    freqs=freqs_opt,
+                    selected_class=selected_class,
+                    algorithm_name=opt_algorithm,
+                    epoch=int(opt_epochs),
+                    pop_size=int(opt_pop),
+                    fs=float(fs_opt)
+                )
+                st.session_state[prop_key] = opt_res
+
+        # If a proposal exists, display Propose & Confirm interface
+        if st.session_state[prop_key] is not None:
+            prop = st.session_state[prop_key]
+            st.success(f"✨ **Optimal {axis_key.capitalize()} Gains Discovered by {prop['algorithm']}!** (Fitness / ITAE: `{prop['fitness']}`)")
+            
+            # Comparative Table: Baseline vs Proposed Swarm Tune
+            prop_df = pd.DataFrame([
+                {
+                    "Metric / Gain": "P-Gain",
+                    "Current Log": f"{base_p:.1f}",
+                    "Swarm Proposed": f"{prop['P']:.1f}",
+                    "Delta": f"{prop['P'] - base_p:+.1f}"
+                },
+                {
+                    "Metric / Gain": "I-Gain",
+                    "Current Log": f"{base_i:.1f}",
+                    "Swarm Proposed": f"{prop['I']:.1f}",
+                    "Delta": f"{prop['I'] - base_i:+.1f}"
+                },
+                {
+                    "Metric / Gain": "D-Gain",
+                    "Current Log": f"{base_d:.1f}",
+                    "Swarm Proposed": f"{prop['D']:.1f}",
+                    "Delta": f"{prop['D'] - base_d:+.1f}"
+                },
+                {
+                    "Metric / Gain": "P:D Ratio",
+                    "Current Log": f"{base_p / max(0.1, base_d):.2f}",
+                    "Swarm Proposed": f"{prop['pd_ratio']:.2f}",
+                    "Delta": f"{prop['pd_ratio'] - (base_p / max(0.1, base_d)):+.2f}"
+                },
+                {
+                    "Metric / Gain": "P:I Ratio",
+                    "Current Log": f"{base_p / max(0.1, base_i):.2f}",
+                    "Swarm Proposed": f"{prop['pi_ratio']:.2f}",
+                    "Delta": f"{prop['pi_ratio'] - (base_p / max(0.1, base_i)):+.2f}"
+                }
+            ])
+            st.dataframe(prop_df, width='stretch')
+
+            col_apply, col_discard = st.columns([1, 1])
+            with col_apply:
+                if st.button(f"✅ Apply Proposed PIDs to {axis_key.capitalize()} Sliders", key=f"apply_swarm_{axis_key}", width='stretch'):
+                    st.session_state[f"tuner_p_{axis_key}"] = float(prop["P"])
+                    st.session_state[f"tuner_i_{axis_key}"] = float(prop["I"])
+                    st.session_state[f"tuner_d_{axis_key}"] = float(prop["D"])
+                    st.session_state[f"tuner_mode_{axis_key}"] = "Direct PID Gains"
+                    st.rerun()
+            with col_discard:
+                if st.button("❌ Dismiss Proposal", key=f"dismiss_swarm_{axis_key}", width='stretch'):
+                    st.session_state[prop_key] = None
+                    st.rerun()
+
     with st.expander("🎛️ Virtual Tuning Simulator & Multiplier Studio", expanded=True):
         tuner_mode = st.radio(
             "Tuning Mode",
@@ -1644,7 +1757,6 @@ with tab_tuner:
             key=f"tuner_mode_{axis_key}"
         )
 
-        is_inav = (st.session_state.current_firmware == "INAV")
         if tuner_mode == "Simplified Firmware Multipliers (Betaflight/INAV)":
             if is_inav:
                 col_m1, col_m2, col_m3 = st.columns(3)
@@ -1695,27 +1807,30 @@ with tab_tuner:
             st.info(f"**Calculated PID for {axis_key.capitalize()} Axis:** `P: {slider_p:.1f}` | `I: {slider_i:.1f}` | `D: {slider_d:.1f}` | `FF: {slider_ff:.1f}`")
         else:
             col_sl_p, col_sl_i, col_sl_d, col_sl_ff = st.columns(4)
+            # Default values: prioritize session state if set by optimizer apply
+            def_p = float(st.session_state.get(f"tuner_p_{axis_key}", base_p))
+            def_i = float(st.session_state.get(f"tuner_i_{axis_key}", base_i))
+            def_d = float(st.session_state.get(f"tuner_d_{axis_key}", base_d))
+            def_ff = float(st.session_state.get(f"tuner_ff_{axis_key}", base_ff))
+
             with col_sl_p:
-                slider_p = st.slider(f"Proportional (P-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(base_p, 5.0, 150.0)), step=1.0, key=f"tuner_p_{axis_key}")
+                slider_p = st.slider(f"Proportional (P-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(def_p, 5.0, 150.0)), step=1.0, key=f"tuner_p_slider_{axis_key}")
             with col_sl_i:
-                slider_i = st.slider(f"Integral (I-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(base_i, 5.0, 150.0)), step=1.0, key=f"tuner_i_{axis_key}")
+                slider_i = st.slider(f"Integral (I-Gain)", min_value=5.0, max_value=150.0, value=float(np.clip(def_i, 5.0, 150.0)), step=1.0, key=f"tuner_i_slider_{axis_key}")
             with col_sl_d:
                 if is_inav and sim_inav_fixed_wing:
                     slider_d = 0.0
-                    st.slider(f"Derivative (D-Gain) [Locked]", min_value=0.0, max_value=0.0, value=0.0, disabled=True, key=f"tuner_d_{axis_key}")
+                    st.slider(f"Derivative (D-Gain) [Locked]", min_value=0.0, max_value=0.0, value=0.0, disabled=True, key=f"tuner_d_slider_{axis_key}")
                 else:
-                    slider_d = st.slider(f"Derivative (D-Gain)", min_value=0.0, max_value=120.0, value=float(np.clip(base_d, 0.0, 120.0)), step=1.0, key=f"tuner_d_{axis_key}")
+                    slider_d = st.slider(f"Derivative (D-Gain)", min_value=0.0, max_value=120.0, value=float(np.clip(def_d, 0.0, 120.0)), step=1.0, key=f"tuner_d_slider_{axis_key}")
             with col_sl_ff:
-                slider_ff = st.slider(f"Feedforward (FF-Gain)", min_value=0.0, max_value=250.0, value=float(np.clip(base_ff, 0.0, 250.0)), step=2.0, key=f"tuner_ff_{axis_key}")
+                slider_ff = st.slider(f"Feedforward (FF-Gain)", min_value=0.0, max_value=250.0, value=float(np.clip(def_ff, 0.0, 250.0)), step=2.0, key=f"tuner_ff_slider_{axis_key}")
 
     simulated_pids = {"P": slider_p, "I": slider_i, "D": slider_d, "FF": slider_ff}
     firmware_str = "INAV" if is_inav else "BETAFLIGHT"
 
     # 4. Simulation Engine & Multi-Log Step Response Traces
-    diff_t_sim = np.diff(first_log_data["microseconds"])
-    median_dt_sim = np.median(diff_t_sim)
-    fs_sim = int(calculate_fs(median_dt_sim))
-
+    fs_sim = fs_base
     setpoint_sig = first_log_data[f"setpoint_{axis_key}"]
     gyro_sig = first_log_data[f"gyro_{axis_key}"]
 
@@ -1728,10 +1843,8 @@ with tab_tuner:
         firmware=firmware_str
     )
 
-    # Compute baseline Wiener step response for first log
-    step_orig, t_orig_ms = estimate_step_response_wiener(
-        setpoint_sig, gyro_sig, fs=fs_sim, snr_ratio=float(snr_slider)
-    )
+    # Baseline Wiener step response for the first log (already computed above)
+    step_orig, t_orig_ms = step_base, t_base_ms
     t_orig_sec = t_orig_ms / 1000.0
 
     # Fit PT2 parametric model (Ideal LTI) on the baseline ground-truth curve
@@ -1784,11 +1897,8 @@ with tab_tuner:
     extra_colors = ["#9c27b0", "#00bcd4", "#e91e63", "#cddc39"]
     for idx_extra, extra_log_name in enumerate(selected_log_names[1:]):
         extra_data = st.session_state["loaded_logs"][extra_log_name]
-        extra_diff_t = np.diff(extra_data["microseconds"])
-        extra_fs = int(calculate_fs(np.median(extra_diff_t)))
-        extra_step, extra_t_ms = estimate_step_response_wiener(
-            extra_data[f"setpoint_{axis_key}"], extra_data[f"gyro_{axis_key}"],
-            fs=extra_fs, snr_ratio=float(snr_slider)
+        extra_step, extra_t_ms, _extra_metrics, _extra_fs = compute_log_step_response(
+            extra_data, axis_key, _snr()
         )
         c_idx = idx_extra % len(extra_colors)
         fig_sim.add_trace(go.Scatter(
@@ -1875,13 +1985,7 @@ with tab_tuner:
             firmware=st.session_state.current_firmware,
             platform=st.session_state.current_platform
         )
-        
-        for rec in tuning_recommendations:
-            status_color = "🔴" if rec["status"] == "CRITICAL" else ("🟡" if rec["status"] == "WARNING" else "🟢")
-            st.markdown(f"**{status_color} {rec['axis_label']}**")
-            st.write(rec["msg"])
-            st.info(f"👉 **Suggested Action:** {rec['action']}")
-            st.markdown("---")
+        render_smart_tune_report(tuning_recommendations)
 
     # Interactive Action Buttons
     col_btn1, col_btn2, col_btn3 = st.columns(3)
@@ -1925,214 +2029,37 @@ with tab_tuner:
             st.info("Simulator session state reset.")
             st.rerun()
 
-# ----------------- TAB 8: Advanced Diagnostics -----------------
-with tab_advanced:
+# ----------------- TAB 7: Advanced Diagnostics -----------------
+@st.fragment
+def _render_advanced():
     st.subheader("Advanced Control & Hardware Diagnostics")
-    st.caption("Bode stability margins, battery voltage sag degradation, propwash severity, TPA breakpoint detection, RC link jitter, and differential setup comparison.")
-
-    # 1. BODE MARGIN ANALYZER RENDER
-    st.markdown("### 1. Bode Stability Margin Analyzer")
-    col_bode_chart, col_bode_metrics = st.columns([2, 1])
-
-    # Compute Bode open-loop margins using active plant and simulated/current PIDs
-    bode_margins = calculate_bode_margins(
-        G_plant=G_plant,
-        freqs=freqs,
-        current_pids=simulated_pids,
-        fs=fs_sim
+    st.caption(
+        "Stability margins, battery sag, propwash / TPA, RC & ESC health, and config diffs — "
+        "all evaluated against the **first selected log's configured PID gains**."
     )
 
-    w_bode = 2 * np.pi * freqs
-    s_bode = 1j * w_bode
+    # --- Shared signal context (formerly leaked from the Simulator tab) --------
+    axis_opts = [a.value.capitalize() for a in active_axes]
+    sim_axis = st.segmented_control(
+        "Analysis axis", axis_opts, default=axis_opts[0], key="adv_axis",
+    ) or axis_opts[0]
+    axis_key = sim_axis.lower()
+
+    setpoint_sig, gyro_sig, fs_sim = axis_signals(first_log_data, axis_key)
+    simulated_pids = parse_axis_pids(log_raw_properties(first_log_name), axis_key)
+    firmware_str = "INAV" if is_inav else "BETAFLIGHT"
+    G_plant, freqs = _cached_physical_plant(
+        setpoint_sig, gyro_sig, fs_sim, firmware_str,
+        simulated_pids["P"], simulated_pids["I"], simulated_pids["D"], simulated_pids["FF"],
+    )
+    _step_orig, t_orig_ms, _m, _fs = compute_log_step_response(first_log_data, axis_key, _snr())
+
     scale_p = pidcts.core.simulator.BF_P_SCALE if not is_inav else pidcts.core.simulator.INAV_P_SCALE
     scale_i = pidcts.core.simulator.BF_I_SCALE if not is_inav else pidcts.core.simulator.INAV_I_SCALE
     scale_d = pidcts.core.simulator.BF_D_SCALE if not is_inav else pidcts.core.simulator.INAV_D_SCALE
 
-    C_bode = (simulated_pids["P"] * scale_p) + \
-             (simulated_pids["I"] * scale_i / (s_bode + 1e-6)) + \
-             (simulated_pids["D"] * scale_d * s_bode)
-    L_bode = C_bode * G_plant
-
-    bode_mag_db = 20.0 * np.log10(np.abs(L_bode) + 1e-12)
-    bode_phase_deg = np.unwrap(np.angle(L_bode)) * (180.0 / np.pi)
-    bode_phase_deg = ((bode_phase_deg + 180.0) % 360.0) - 180.0
-
-    with col_bode_chart:
-        from plotly.subplots import make_subplots
-        fig_bode = make_subplots(
-            rows=2, cols=1,
-            shared_xaxes=True,
-            vertical_spacing=0.08,
-            subplot_titles=("Open-Loop Gain |L(f)| (dB)", "Open-Loop Phase ∠L(f) (deg)")
-        )
-
-        # Magnitude plot
-        fig_bode.add_trace(
-            go.Scatter(x=freqs, y=bode_mag_db, name="Magnitude (dB)", line=dict(color="#00e676", width=2.0)),
-            row=1, col=1
-        )
-        fig_bode.add_hline(y=0.0, line_dash="dash", line_color="#888888", row=1, col=1)
-
-        if bode_margins["crossover_hz"] is not None:
-            fig_bode.add_vline(
-                x=bode_margins["crossover_hz"], line_dash="dot", line_color="#ff9800",
-                annotation_text=f"0dB Crossover: {bode_margins['crossover_hz']:.1f}Hz",
-                annotation_position="top right", row=1, col=1
-            )
-
-        # Phase plot
-        fig_bode.add_trace(
-            go.Scatter(x=freqs, y=bode_phase_deg, name="Phase (deg)", line=dict(color="#2196f3", width=2.0)),
-            row=2, col=1
-        )
-        fig_bode.add_hline(y=-180.0, line_dash="dash", line_color="#f44336", row=2, col=1)
-
-        if bode_margins["phase_crossing_hz"] is not None:
-            fig_bode.add_vline(
-                x=bode_margins["phase_crossing_hz"], line_dash="dot", line_color="#f44336",
-                annotation_text=f"-180° Crossing: {bode_margins['phase_crossing_hz']:.1f}Hz",
-                annotation_position="bottom right", row=2, col=1
-            )
-
-        fig_bode.update_xaxes(type="log", title_text="Frequency (Hz)", row=2, col=1, range=[0, 3])
-        fig_bode.update_xaxes(type="log", row=1, col=1, range=[0, 3])
-        fig_bode.update_yaxes(title_text="Gain (dB)", row=1, col=1)
-        fig_bode.update_yaxes(title_text="Phase (°)", row=2, col=1)
-        fig_bode.update_layout(template="plotly_dark", height=450, showlegend=False)
-        st.plotly_chart(fig_bode, width='stretch', key=f"chart_bode_{axis_key}")
-
-    with col_bode_metrics:
-        st.markdown("#### 🎯 Stability Margin Card")
-        pm_val = bode_margins["PM_deg"]
-        gm_val = bode_margins["GM_db"]
-
-        # Phase Margin Metric
-        if pm_val is not None:
-            pm_color = "🟢" if pm_val >= 45.0 else ("🟡" if pm_val >= 30.0 else "🔴")
-            st.metric(
-                label=f"{pm_color} Phase Margin (PM)",
-                value=f"{pm_val:.1f}°",
-                help="Recommended: > 45° for robust damping without ringing."
-            )
-        else:
-            st.metric(label="Phase Margin (PM)", value="N/A")
-
-        # Gain Margin Metric
-        if gm_val is not None:
-            gm_color = "🟢" if gm_val >= 6.0 else ("🟡" if gm_val >= 3.0 else "🔴")
-            st.metric(
-                label=f"{gm_color} Gain Margin (GM)",
-                value=f"{gm_val:.1f} dB",
-                help="Recommended: > 6.0 dB to prevent motor heat and self-excited oscillations."
-            )
-        else:
-            st.metric(label="Gain Margin (GM)", value="N/A")
-
-        st.markdown(f"**Gain Crossover:** `{bode_margins['crossover_hz']:.1f} Hz`")
-        st.markdown(f"**Phase Crossover:** `{bode_margins['phase_crossing_hz']:.1f} Hz`")
-
-        if pm_val is not None and pm_val < 30.0:
-            st.error("⚠️ Critical Phase Margin! High risk of self-excited resonance. Reduce P-term multipliers.")
-        elif pm_val is not None and pm_val < 45.0:
-            st.warning("Marginal Phase Margin. Vehicle may exhibit slight overshoot or low damping.")
-        else:
-            st.success("Stable phase margin. Control loop satisfies classical Nyquist stability criteria.")
-
-    # 2. BATTERY SAG & GAIN DEGRADATION OVERLAYS
-    st.markdown("---")
-    st.markdown("### 2. Battery Voltage Sag & Step Response Gain Degradation")
-    st.caption("Compares isolated step responses across high (>4.0V/cell), mid (3.7-4.0V/cell), and low (<3.7V/cell) battery epochs to detect thrust loss and sluggishness.")
-
-    col_vbat_plot, col_vbat_info = st.columns([2, 1])
-
-    # Fetch vbat from first log
-    vbat_col = "vbat" if "vbat" in first_log_data else ("vbatLatest" if "vbatLatest" in first_log_data else None)
-    if vbat_col is not None and len(first_log_data[vbat_col]) > 0:
-        vbat_sig = np.array(first_log_data[vbat_col], dtype=float)
-        # If in millivolts or scaled, normalize to volts
-        if np.max(vbat_sig) > 100.0:
-            vbat_sig = vbat_sig / 100.0 if np.max(vbat_sig) < 3000.0 else vbat_sig / 1000.0
-
-        vbat_epochs = analyze_vbat_gain_degradation(
-            setpoint=setpoint_sig,
-            gyro=gyro_sig,
-            vbat=vbat_sig,
-            fs=fs_sim
-        )
-
-        with col_vbat_plot:
-            fig_vbat = go.Figure()
-            colors_vbat = {
-                "high": ("#4caf50", "High Cell (> 4.0V/cell)"),
-                "mid": ("#ffeb3b", "Mid Cell (3.7V - 4.0V/cell)"),
-                "low": ("#f44336", "Low Cell (< 3.7V/cell)")
-            }
-
-            has_valid_epoch = False
-            for ep_key, (c_color, ep_label) in colors_vbat.items():
-                t_ep, step_ep = vbat_epochs[ep_key]
-                if t_ep is not None and step_ep is not None:
-                    has_valid_epoch = True
-                    fig_vbat.add_trace(go.Scatter(
-                        x=t_ep, y=step_ep,
-                        mode="lines",
-                        name=ep_label,
-                        line=dict(color=c_color, width=2.5)
-                    ))
-
-            fig_vbat.add_trace(go.Scatter(
-                x=t_orig_ms, y=np.ones_like(t_orig_ms),
-                mode="lines", name="Steady State (1.0)",
-                line=dict(color="#888888", dash="dash", width=1.0)
-            ))
-
-            fig_vbat.update_layout(
-                template="plotly_dark",
-                title=f"Step Response Voltage Epoch Overlay ({sim_axis} Axis)",
-                xaxis=dict(title="Time (ms)"),
-                yaxis=dict(title="Normalized Step Response"),
-                height=380,
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5)
-            )
-            st.plotly_chart(fig_vbat, width='stretch', key=f"chart_vbat_sag_{axis_key}")
-
-        with col_vbat_info:
-            st.markdown("#### 🔋 Battery Epoch Insights")
-            max_volts = float(np.max(vbat_sig))
-            min_volts = float(np.min(vbat_sig))
-            cells_est = 6 if max_volts > 18.0 else 4
-            st.markdown(f"- **Estimated Cell Count:** `{cells_est}S LiPo`")
-            st.markdown(f"- **Max Pack Voltage:** `{max_volts:.2f} V` ({max_volts / cells_est:.2f}V/cell)")
-            st.markdown(f"- **Min Pack Voltage:** `{min_volts:.2f} V` ({min_volts / cells_est:.2f}V/cell)")
-
-            t_high, step_high = vbat_epochs.get("high", (None, None))
-            t_low, step_low = vbat_epochs.get("low", (None, None))
-            if t_high is not None and t_low is not None and step_high is not None and step_low is not None:
-                m_high = compute_metrics(step_high, t_high)
-                m_low = compute_metrics(step_low, t_low)
-                if m_high.rise_time_ms and m_low.rise_time_ms:
-                    rise_delta = m_low.rise_time_ms - m_high.rise_time_ms
-                    st.metric(
-                        "Sag Rise-Time Penalty",
-                        f"+{rise_delta:.1f} ms" if rise_delta > 0 else f"{rise_delta:.1f} ms",
-                        delta=f"High: {m_high.rise_time_ms:.1f}ms → Low: {m_low.rise_time_ms:.1f}ms",
-                        delta_color="inverse"
-                    )
-                    if rise_delta > 5.0:
-                        st.info("💡 High voltage sag degradation detected. Enabling vbat_sag_compensation or raising TPA breakpoint can recover end-of-pack responsiveness.")
-            else:
-                st.caption("Flight duration in specific voltage bands was brief (< 0.5s). Showing available epoch traces.")
-    else:
-        st.info("Battery voltage sensor data (`vbat`) not present or not recorded in this blackbox log.")
-
-    # 3. PROPWASH SEVERITY INDEX & TPA BREAKPOINT AUTO-DETECTOR
-    st.markdown("---")
-    st.markdown("### 3. Propwash Severity Index (PSI) & Throttle PID Attenuation (TPA) Optimizer")
-
-    col_psi, col_tpa = st.columns(2)
-
+    # Throttle % and D-term signal (shared by the Propwash/TPA and RC/ESC tabs)
     throttle_sig = np.array(first_log_data.get("throttle", np.zeros_like(gyro_sig)), dtype=float)
-    # Normalize throttle to 0-100%
     if np.max(throttle_sig) > 1100.0:
         throttle_pct = ((throttle_sig - 1000.0) / 1000.0) * 100.0
     elif np.max(throttle_sig) > 1.5:
@@ -2141,7 +2068,7 @@ with tab_advanced:
         throttle_pct = throttle_sig * 100.0
     throttle_pct = np.clip(throttle_pct, 0.0, 100.0)
 
-    d_col_name = f"axisD[{0 if axis_key=='roll' else (1 if axis_key=='pitch' else 2)}]"
+    d_col_name = f"axisD[{0 if axis_key == 'roll' else (1 if axis_key == 'pitch' else 2)}]"
     if d_col_name in first_log_data:
         d_term_sig = np.array(first_log_data[d_col_name], dtype=float)
     elif f"d_{axis_key}" in first_log_data:
@@ -2149,180 +2076,348 @@ with tab_advanced:
     else:
         d_term_sig = np.gradient(gyro_sig) * (simulated_pids["D"] * scale_d)
 
-    with col_psi:
-        st.markdown("#### 🌪️ Propwash Severity Index (PSI)")
-        psi_score = detect_propwash_severity_index(gyro=gyro_sig, throttle=throttle_pct, fs=fs_sim)
-        
-        psi_status = "🟢 Excellent (< 5.0)" if psi_score < 5.0 else ("🟡 Moderate (5.0 - 15.0)" if psi_score < 15.0 else "🔴 High (> 15.0)")
-        st.metric(
-            label="PSI Score (20 - 80 Hz RMS)",
-            value=f"{psi_score:.2f} amp-units",
-            delta=psi_status,
-            delta_color="off"
-        )
-        st.caption("Measures integrated turbulent kinetic energy during fast throttle dip-and-punch recovery maneuvers.")
-        if psi_score > 15.0:
-            st.warning("⚠️ High propwash oscillations detected. Consider increasing D-term damping or tuning low-end feedforward transition.")
+    t_bode, t_vbat, t_pw, t_rc, t_diff = st.tabs([
+        "Stability (Bode)", "Battery Sag", "Propwash & TPA", "RC & ESC", "Config Diff",
+    ])
 
-    with col_tpa:
-        st.markdown("#### ⚡ Dynamic TPA Breakpoint Detector")
-        tpa_diag = auto_detect_tpa_breakpoint(gyro=gyro_sig, d_term=d_term_sig, throttle=throttle_pct, fs=fs_sim)
-        
-        # Plot D-term noise per throttle bracket
-        bracket_labels = [f"{i*10}-{(i+1)*10}%" for i in range(10)]
-        fig_tpa = go.Figure(data=[
-            go.Bar(x=bracket_labels, y=tpa_diag["noise_curve"], marker_color="#ff9800")
-        ])
-        fig_tpa.update_layout(
-            template="plotly_dark",
-            title="D-Term RMS Noise (30-80 Hz) vs Throttle Bracket",
-            xaxis=dict(title="Throttle Bracket"),
-            yaxis=dict(title="RMS Noise (amp-units)"),
-            height=250,
-            margin=dict(l=20, r=20, t=35, b=20)
-        )
-        st.plotly_chart(fig_tpa, width='stretch', key=f"chart_tpa_bar_{axis_key}")
+    # ================= Bode Stability Margin Analyzer =================
+    with t_bode:
+        col_bode_chart, col_bode_metrics = st.columns([2, 1])
 
-        st.info(
-            f"**Recommended TPA Breakpoint:** `{tpa_diag['breakpoint_us']} µs` | "
-            f"**Suggested TPA Rate:** `{tpa_diag['suggested_rate']:.2f}`"
+        bode_margins = calculate_bode_margins(
+            G_plant=G_plant, freqs=freqs, current_pids=simulated_pids, fs=fs_sim,
         )
 
-    # 4. RC LINK JITTER & ESC SLIP RATIO
-    st.markdown("---")
-    st.markdown("### 4. RC Link Jitter & ESC Hardware Slip Diagnostics")
+        w_bode = 2 * np.pi * freqs
+        s_bode = 1j * w_bode
+        C_bode = (simulated_pids["P"] * scale_p) + \
+                 (simulated_pids["I"] * scale_i / (s_bode + 1e-6)) + \
+                 (simulated_pids["D"] * scale_d * s_bode)
+        L_bode = C_bode * G_plant
 
-    col_rc_jitter, col_esc_slip = st.columns(2)
+        bode_mag_db = 20.0 * np.log10(np.abs(L_bode) + 1e-12)
+        bode_phase_deg = np.unwrap(np.angle(L_bode)) * (180.0 / np.pi)
+        bode_phase_deg = ((bode_phase_deg + 180.0) % 360.0) - 180.0
 
-    with col_rc_jitter:
-        st.markdown("#### 📡 RC Link Jitter & Motor Heat Bleed")
-        jitter_results = analyze_rc_jitter_spikes(setpoint=setpoint_sig, d_term=d_term_sig, fs=fs_sim)
-        heat_idx = jitter_results["jitter_to_heat_pct"]
+        with col_bode_chart:
+            from plotly.subplots import make_subplots
+            fig_bode = make_subplots(
+                rows=2, cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.08,
+                subplot_titles=("Open-Loop Gain |L(f)| (dB)", "Open-Loop Phase ∠L(f) (deg)")
+            )
 
-        st.metric(
-            label="Jitter-to-Heat Index",
-            value=f"{heat_idx:.1f}%",
-            delta="Normal (< 15%)" if heat_idx <= 15.0 else "High Jitter Bleed (> 15%)",
-            delta_color="off" if heat_idx <= 15.0 else "inverse"
-        )
+            # Magnitude plot
+            fig_bode.add_trace(
+                go.Scatter(x=freqs, y=bode_mag_db, name="Magnitude (dB)", line=dict(color="#00e676", width=2.0)),
+                row=1, col=1
+            )
+            fig_bode.add_hline(y=0.0, line_dash="dash", line_color="#888888", row=1, col=1)
 
-        if heat_idx > 15.0:
-            st.warning("⚠️ High RC packet jitter bleeding into your FF control loop. We recommend raising your RC Smoothing filter interpolation cutoff!")
+            if bode_margins["crossover_hz"] is not None:
+                fig_bode.add_vline(
+                    x=bode_margins["crossover_hz"], line_dash="dot", line_color="#ff9800",
+                    annotation_text=f"0dB Crossover: {bode_margins['crossover_hz']:.1f}Hz",
+                    annotation_position="top right", row=1, col=1
+                )
+
+            # Phase plot
+            fig_bode.add_trace(
+                go.Scatter(x=freqs, y=bode_phase_deg, name="Phase (deg)", line=dict(color="#2196f3", width=2.0)),
+                row=2, col=1
+            )
+            fig_bode.add_hline(y=-180.0, line_dash="dash", line_color="#f44336", row=2, col=1)
+
+            if bode_margins["phase_crossing_hz"] is not None:
+                fig_bode.add_vline(
+                    x=bode_margins["phase_crossing_hz"], line_dash="dot", line_color="#f44336",
+                    annotation_text=f"-180° Crossing: {bode_margins['phase_crossing_hz']:.1f}Hz",
+                    annotation_position="bottom right", row=2, col=1
+                )
+
+            fig_bode.update_xaxes(type="log", title_text="Frequency (Hz)", row=2, col=1, range=[0, 3])
+            fig_bode.update_xaxes(type="log", row=1, col=1, range=[0, 3])
+            fig_bode.update_yaxes(title_text="Gain (dB)", row=1, col=1)
+            fig_bode.update_yaxes(title_text="Phase (°)", row=2, col=1)
+            fig_bode.update_layout(template="plotly_dark", height=450, showlegend=False)
+            st.plotly_chart(fig_bode, width='stretch', key=f"chart_bode_{axis_key}")
+
+        with col_bode_metrics:
+            st.markdown("#### 🎯 Stability Margin Card")
+            pm_val = bode_margins["PM_deg"]
+            gm_val = bode_margins["GM_db"]
+
+            # Phase Margin Metric
+            if pm_val is not None:
+                pm_color = "🟢" if pm_val >= 45.0 else ("🟡" if pm_val >= 30.0 else "🔴")
+                st.metric(
+                    label=f"{pm_color} Phase Margin (PM)",
+                    value=f"{pm_val:.1f}°",
+                    help="Recommended: > 45° for robust damping without ringing."
+                )
+            else:
+                st.metric(label="Phase Margin (PM)", value="N/A")
+
+            # Gain Margin Metric
+            if gm_val is not None:
+                gm_color = "🟢" if gm_val >= 6.0 else ("🟡" if gm_val >= 3.0 else "🔴")
+                st.metric(
+                    label=f"{gm_color} Gain Margin (GM)",
+                    value=f"{gm_val:.1f} dB",
+                    help="Recommended: > 6.0 dB to prevent motor heat and self-excited oscillations."
+                )
+            else:
+                st.metric(label="Gain Margin (GM)", value="N/A")
+
+            st.markdown(f"**Gain Crossover:** `{bode_margins['crossover_hz']:.1f} Hz`")
+            st.markdown(f"**Phase Crossover:** `{bode_margins['phase_crossing_hz']:.1f} Hz`")
+
+            if pm_val is not None and pm_val < 30.0:
+                st.error("⚠️ Critical Phase Margin! High risk of self-excited resonance. Reduce P-term multipliers.")
+            elif pm_val is not None and pm_val < 45.0:
+                st.warning("Marginal Phase Margin. Vehicle may exhibit slight overshoot or low damping.")
+            else:
+                st.success("Stable phase margin. Control loop satisfies classical Nyquist stability criteria.")
+
+    with t_vbat:
+        st.caption("Isolated step responses across high (>4.0V/cell), mid (3.7-4.0V/cell), and low (<3.7V/cell) battery epochs — detects thrust loss and sag-induced sluggishness.")
+
+        col_vbat_plot, col_vbat_info = st.columns([2, 1])
+
+        # Fetch vbat from first log
+        vbat_col = "vbat" if "vbat" in first_log_data else ("vbatLatest" if "vbatLatest" in first_log_data else None)
+        if vbat_col is not None and len(first_log_data[vbat_col]) > 0:
+            vbat_sig = np.array(first_log_data[vbat_col], dtype=float)
+            # If in millivolts or scaled, normalize to volts
+            if np.max(vbat_sig) > 100.0:
+                vbat_sig = vbat_sig / 100.0 if np.max(vbat_sig) < 3000.0 else vbat_sig / 1000.0
+
+            vbat_epochs = analyze_vbat_gain_degradation(
+                setpoint=setpoint_sig,
+                gyro=gyro_sig,
+                vbat=vbat_sig,
+                fs=fs_sim
+            )
+
+            with col_vbat_plot:
+                fig_vbat = go.Figure()
+                colors_vbat = {
+                    "high": ("#4caf50", "High Cell (> 4.0V/cell)"),
+                    "mid": ("#ffeb3b", "Mid Cell (3.7V - 4.0V/cell)"),
+                    "low": ("#f44336", "Low Cell (< 3.7V/cell)")
+                }
+
+                has_valid_epoch = False
+                for ep_key, (c_color, ep_label) in colors_vbat.items():
+                    t_ep, step_ep = vbat_epochs[ep_key]
+                    if t_ep is not None and step_ep is not None:
+                        has_valid_epoch = True
+                        fig_vbat.add_trace(go.Scatter(
+                            x=t_ep, y=step_ep,
+                            mode="lines",
+                            name=ep_label,
+                            line=dict(color=c_color, width=2.5)
+                        ))
+
+                fig_vbat.add_trace(go.Scatter(
+                    x=t_orig_ms, y=np.ones_like(t_orig_ms),
+                    mode="lines", name="Steady State (1.0)",
+                    line=dict(color="#888888", dash="dash", width=1.0)
+                ))
+
+                fig_vbat.update_layout(
+                    template="plotly_dark",
+                    title=f"Step Response Voltage Epoch Overlay ({sim_axis} Axis)",
+                    xaxis=dict(title="Time (ms)"),
+                    yaxis=dict(title="Normalized Step Response"),
+                    height=380,
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5)
+                )
+                st.plotly_chart(fig_vbat, width='stretch', key=f"chart_vbat_sag_{axis_key}")
+
+            with col_vbat_info:
+                st.markdown("#### 🔋 Battery Epoch Insights")
+                max_volts = float(np.max(vbat_sig))
+                min_volts = float(np.min(vbat_sig))
+                cells_est = 6 if max_volts > 18.0 else 4
+                st.markdown(f"- **Estimated Cell Count:** `{cells_est}S LiPo`")
+                st.markdown(f"- **Max Pack Voltage:** `{max_volts:.2f} V` ({max_volts / cells_est:.2f}V/cell)")
+                st.markdown(f"- **Min Pack Voltage:** `{min_volts:.2f} V` ({min_volts / cells_est:.2f}V/cell)")
+
+                t_high, step_high = vbat_epochs.get("high", (None, None))
+                t_low, step_low = vbat_epochs.get("low", (None, None))
+                if t_high is not None and t_low is not None and step_high is not None and step_low is not None:
+                    m_high = compute_metrics(step_high, t_high)
+                    m_low = compute_metrics(step_low, t_low)
+                    if m_high.rise_time_ms and m_low.rise_time_ms:
+                        rise_delta = m_low.rise_time_ms - m_high.rise_time_ms
+                        st.metric(
+                            "Sag Rise-Time Penalty",
+                            f"+{rise_delta:.1f} ms" if rise_delta > 0 else f"{rise_delta:.1f} ms",
+                            delta=f"High: {m_high.rise_time_ms:.1f}ms → Low: {m_low.rise_time_ms:.1f}ms",
+                            delta_color="inverse"
+                        )
+                        if rise_delta > 5.0:
+                            st.info("💡 High voltage sag degradation detected. Enabling vbat_sag_compensation or raising TPA breakpoint can recover end-of-pack responsiveness.")
+                else:
+                    st.caption("Flight duration in specific voltage bands was brief (< 0.5s). Showing available epoch traces.")
         else:
-            st.success("Clean RC packet smoothing. No significant packet stepping bleed detected.")
+            st.info("Battery voltage sensor data (`vbat`) not present or not recorded in this blackbox log.")
 
-    with col_esc_slip:
-        st.markdown("#### ⚙️ ESC Slip Ratio & Desync Risk")
-        # Check if motor and erpm columns exist
-        motor_col = "motor[0]" if "motor[0]" in first_log_data else ("motor_0" if "motor_0" in first_log_data else None)
-        erpm_col = "erpm[0]" if "erpm[0]" in first_log_data else ("erpm_0" if "erpm_0" in first_log_data else None)
+    with t_pw:
+        st.caption("Propwash turbulence energy and an auto-detected TPA breakpoint / rate for the selected axis.")
 
-        if motor_col is not None and erpm_col is not None:
-            motor_sig = np.array(first_log_data[motor_col], dtype=float)
-            erpm_sig = np.array(first_log_data[erpm_col], dtype=float)
-            slip_diag = calculate_esc_slip_ratio(commanded_motor=motor_sig, actual_erpm=erpm_sig, fs=fs_sim)
+        col_psi, col_tpa = st.columns(2)
+
+        with col_psi:
+            st.markdown("#### 🌪️ Propwash Severity Index (PSI)")
+            psi_score = detect_propwash_severity_index(gyro=gyro_sig, throttle=throttle_pct, fs=fs_sim)
+        
+            psi_status = "🟢 Excellent (< 5.0)" if psi_score < 5.0 else ("🟡 Moderate (5.0 - 15.0)" if psi_score < 15.0 else "🔴 High (> 15.0)")
+            st.metric(
+                label="PSI Score (20 - 80 Hz RMS)",
+                value=f"{psi_score:.2f} amp-units",
+                delta=psi_status,
+                delta_color="off"
+            )
+            st.caption("Measures integrated turbulent kinetic energy during fast throttle dip-and-punch recovery maneuvers.")
+            if psi_score > 15.0:
+                st.warning("⚠️ High propwash oscillations detected. Consider increasing D-term damping or tuning low-end feedforward transition.")
+
+        with col_tpa:
+            st.markdown("#### ⚡ Dynamic TPA Breakpoint Detector")
+            tpa_diag = auto_detect_tpa_breakpoint(gyro=gyro_sig, d_term=d_term_sig, throttle=throttle_pct, fs=fs_sim)
+        
+            # Plot D-term noise per throttle bracket
+            bracket_labels = [f"{i*10}-{(i+1)*10}%" for i in range(10)]
+            fig_tpa = go.Figure(data=[
+                go.Bar(x=bracket_labels, y=tpa_diag["noise_curve"], marker_color="#ff9800")
+            ])
+            fig_tpa.update_layout(
+                template="plotly_dark",
+                title="D-Term RMS Noise (30-80 Hz) vs Throttle Bracket",
+                xaxis=dict(title="Throttle Bracket"),
+                yaxis=dict(title="RMS Noise (amp-units)"),
+                height=250,
+                margin=dict(l=20, r=20, t=35, b=20)
+            )
+            st.plotly_chart(fig_tpa, width='stretch', key=f"chart_tpa_bar_{axis_key}")
+
+            st.info(
+                f"**Recommended TPA Breakpoint:** `{tpa_diag['breakpoint_us']} µs` | "
+                f"**Suggested TPA Rate:** `{tpa_diag['suggested_rate']:.2f}`"
+            )
+
+    with t_rc:
+        st.caption("RC-link packet jitter bleeding into the control loop, and ESC command-vs-eRPM slip / desync risk.")
+
+        col_rc_jitter, col_esc_slip = st.columns(2)
+
+        with col_rc_jitter:
+            st.markdown("#### 📡 RC Link Jitter & Motor Heat Bleed")
+            jitter_results = analyze_rc_jitter_spikes(setpoint=setpoint_sig, d_term=d_term_sig, fs=fs_sim)
+            heat_idx = jitter_results["jitter_to_heat_pct"]
 
             st.metric(
-                label="ESC Dynamic Slip Ratio",
-                value=f"{slip_diag['slip_ratio']:.2f}x",
-                delta="Safe" if not slip_diag["is_at_desync_risk"] else "Desync Risk (> 1.45)",
-                delta_color="off" if not slip_diag["is_at_desync_risk"] else "inverse"
+                label="Jitter-to-Heat Index",
+                value=f"{heat_idx:.1f}%",
+                delta="Normal (< 15%)" if heat_idx <= 15.0 else "High Jitter Bleed (> 15%)",
+                delta_color="off" if heat_idx <= 15.0 else "inverse"
             )
-            if slip_diag["is_at_desync_risk"]:
-                st.error("⚠️ High ESC slip ratio detected during throttle transients! Motor RPM is severely lagging commanded torque (potential motor demag or loose prop).")
+
+            if heat_idx > 15.0:
+                st.warning("⚠️ High RC packet jitter bleeding into your FF control loop. We recommend raising your RC Smoothing filter interpolation cutoff!")
             else:
-                st.success("ESC transient response within optimal physical slip envelope.")
+                st.success("Clean RC packet smoothing. No significant packet stepping bleed detected.")
+
+        with col_esc_slip:
+            st.markdown("#### ⚙️ ESC Slip Ratio & Desync Risk")
+            # Check if motor and erpm columns exist
+            motor_col = "motor[0]" if "motor[0]" in first_log_data else ("motor_0" if "motor_0" in first_log_data else None)
+            erpm_col = "erpm[0]" if "erpm[0]" in first_log_data else ("erpm_0" if "erpm_0" in first_log_data else None)
+
+            if motor_col is not None and erpm_col is not None:
+                motor_sig = np.array(first_log_data[motor_col], dtype=float)
+                erpm_sig = np.array(first_log_data[erpm_col], dtype=float)
+                slip_diag = calculate_esc_slip_ratio(commanded_motor=motor_sig, actual_erpm=erpm_sig, fs=fs_sim)
+
+                st.metric(
+                    label="ESC Dynamic Slip Ratio",
+                    value=f"{slip_diag['slip_ratio']:.2f}x",
+                    delta="Safe" if not slip_diag["is_at_desync_risk"] else "Desync Risk (> 1.45)",
+                    delta_color="off" if not slip_diag["is_at_desync_risk"] else "inverse"
+                )
+                if slip_diag["is_at_desync_risk"]:
+                    st.error("⚠️ High ESC slip ratio detected during throttle transients! Motor RPM is severely lagging commanded torque (potential motor demag or loose prop).")
+                else:
+                    st.success("ESC transient response within optimal physical slip envelope.")
+            else:
+                st.info("Bidirectional DSHOT telemetry (`erpm`) not enabled or recorded in this flight log.")
+
+    with t_diff:
+        st.caption("Inspect and isolate modified Betaflight / INAV parameters between two loaded flight sessions.")
+
+        loaded_logs_list = list(st.session_state["loaded_logs"].keys())
+        if len(loaded_logs_list) >= 2:
+            col_sel_a, col_sel_b = st.columns(2)
+            with col_sel_a:
+                comp_log_a = st.selectbox(
+                    "Log A (Baseline)",
+                    loaded_logs_list,
+                    index=0,
+                    key="diff_comp_log_a"
+                )
+            with col_sel_b:
+                default_b_idx = 1 if len(loaded_logs_list) > 1 else 0
+                comp_log_b = st.selectbox(
+                    "Log B (Comparison)",
+                    loaded_logs_list,
+                    index=default_b_idx,
+                    key="diff_comp_log_b"
+                )
+
+            headers_a = st.session_state["loaded_headers"].get(comp_log_a, {})
+            headers_b = st.session_state["loaded_headers"].get(comp_log_b, {})
+
+            raw_a = headers_a.get("raw_properties", headers_a) if isinstance(headers_a, dict) else {}
+            raw_b = headers_b.get("raw_properties", headers_b) if isinstance(headers_b, dict) else {}
+
+            diff_data = []
+            all_keys = set(raw_a.keys()).union(set(raw_b.keys()))
+            for key in sorted(all_keys):
+                val_a = raw_a.get(key, "N/A")
+                val_b = raw_b.get(key, "N/A")
+                if str(val_a).strip() != str(val_b).strip():
+                    diff_data.append({
+                        "Parameter": str(key),
+                        f"Log A ({comp_log_a})": str(val_a),
+                        f"Log B ({comp_log_b})": str(val_b)
+                    })
+
+            diff_df = pd.DataFrame(diff_data)
+
+            if not diff_df.empty:
+                st.markdown(f"**Found `{len(diff_df)}` parameter difference(s) between `{comp_log_a}` and `{comp_log_b}`:**")
+                st.dataframe(diff_df, width='stretch', key=f"diff_df_{comp_log_a}_{comp_log_b}")
+            else:
+                st.info(f"Configurations between `{comp_log_a}` and `{comp_log_b}` are identical.")
         else:
-            st.info("Bidirectional DSHOT telemetry (`erpm`) not enabled or recorded in this flight log.")
+            st.info("Load at least two flight logs into the session to run differential setup comparison.")
 
-    # 5. SIDE-BY-SIDE DIFFERENTIAL SETUP COMPARER
-    st.markdown("---")
-    st.markdown("### 5. Side-by-Side Configuration Differential Comparator")
-    st.caption("Inspect and isolate modified Betaflight/INAV parameters between two flight sessions.")
-
-    loaded_logs_list = list(st.session_state["loaded_logs"].keys())
-    if len(loaded_logs_list) >= 2:
-        col_sel_a, col_sel_b = st.columns(2)
-        with col_sel_a:
-            comp_log_a = st.selectbox(
-                "Log A (Baseline)",
-                loaded_logs_list,
-                index=0,
-                key="diff_comp_log_a"
-            )
-        with col_sel_b:
-            default_b_idx = 1 if len(loaded_logs_list) > 1 else 0
-            comp_log_b = st.selectbox(
-                "Log B (Comparison)",
-                loaded_logs_list,
-                index=default_b_idx,
-                key="diff_comp_log_b"
-            )
-
-        headers_a = st.session_state["loaded_headers"].get(comp_log_a, {})
-        headers_b = st.session_state["loaded_headers"].get(comp_log_b, {})
-
-        raw_a = headers_a.get("raw_properties", headers_a) if isinstance(headers_a, dict) else {}
-        raw_b = headers_b.get("raw_properties", headers_b) if isinstance(headers_b, dict) else {}
-
-        diff_data = []
-        all_keys = set(raw_a.keys()).union(set(raw_b.keys()))
-        for key in sorted(all_keys):
-            val_a = raw_a.get(key, "N/A")
-            val_b = raw_b.get(key, "N/A")
-            if str(val_a).strip() != str(val_b).strip():
-                diff_data.append({
-                    "Parameter": str(key),
-                    f"Log A ({comp_log_a})": str(val_a),
-                    f"Log B ({comp_log_b})": str(val_b)
-                })
-
-        diff_df = pd.DataFrame(diff_data)
-
-        if not diff_df.empty:
-            st.markdown(f"**Found `{len(diff_df)}` parameter difference(s) between `{comp_log_a}` and `{comp_log_b}`:**")
-            st.dataframe(diff_df, width='stretch', key=f"diff_df_{comp_log_a}_{comp_log_b}")
-        else:
-            st.info(f"Configurations between `{comp_log_a}` and `{comp_log_b}` are identical.")
-    else:
-        st.info("Load at least two flight logs into the session to run differential setup comparison.")
-
-# ----------------- TAB 9: Preset Advisor -----------------
-with tab_presets:
+# ----------------- TAB 8: Preset Advisor -----------------
+@st.fragment
+def _render_presets():
     st.subheader("Community Preset Advisor & Multi-DB Matching")
     st.caption("Matches your active flight PID ratios and filter multipliers against Betaflight's community tune database (`presets_persistent.db`).")
 
     presets_db_path = "presets_persistent.db"
 
     # 1. Extract Pilot Vector from active flight log (blackbox_all.db / session state)
-    first_headers = st.session_state["loaded_headers"].get(first_log_name, {})
-    first_props = first_headers.get("raw_properties", first_headers) if isinstance(first_headers, dict) else {}
+    first_props = log_raw_properties(first_log_name)
 
-    def extract_val(props_dict, target_axis, gain_type, default_val):
-        target_axis = target_axis.lower()
-        gain_type = gain_type.lower()
-        candidates = [
-            f"{gain_type}_{target_axis}", f"{target_axis}_{gain_type}",
-            f"{gain_type} {target_axis}", f"{target_axis} {gain_type}",
-            f"{gain_type}[{target_axis}]", f"pid_{gain_type}_{target_axis}"
-        ]
-        for k, v in props_dict.items():
-            if k.lower().replace("-", "_").strip() in candidates:
-                try:
-                    return float(v)
-                except Exception:
-                    pass
-        combined_key = f"{target_axis}pid"
-        for k, v in props_dict.items():
-            if k.lower().replace("_", "").replace("-", "").strip() == combined_key:
-                try:
-                    parts = [float(x.strip()) for x in str(v).split(",") if x.strip()]
-                    if gain_type == "p" and len(parts) >= 1: return parts[0]
-                    elif gain_type == "i" and len(parts) >= 2: return parts[1]
-                    elif gain_type == "d" and len(parts) >= 3: return parts[2]
-                except Exception:
-                    pass
-        return default_val
+    # Same robust header-gain parsing as the tuning tabs.
+    extract_val = extract_axis_gain
 
     log_rp = extract_val(first_props, "roll", "p", 45.0)
     log_ri = extract_val(first_props, "roll", "i", 50.0)
@@ -2334,15 +2429,10 @@ with tab_presets:
 
     # Extract Filter Multipliers from headers if present
     def get_hdr_mult(keys, default_v=1.0):
-        for k in keys:
-            for pk, pv in first_props.items():
-                if pk.lower().replace("-", "_").strip() == k.lower().replace("-", "_").strip():
-                    try:
-                        val = float(pv)
-                        return val / 100.0 if val > 10.0 else val
-                    except Exception:
-                        pass
-        return default_v
+        val = header_lookup(first_props, keys, None)
+        if val is None:
+            return default_v
+        return val / 100.0 if val > 10.0 else val
 
     pilot_gyro = get_hdr_mult(["simplified_gyro_filter_multiplier", "gyro_filter_multiplier"], 1.0)
     pilot_dterm = get_hdr_mult(["simplified_dterm_filter_multiplier", "dterm_filter_multiplier"], 1.0)
@@ -2578,26 +2668,15 @@ with tab_presets:
                     if bbl_val is not None:
                         params_to_compare.append((f"CLI: {p_key}", bbl_val, p_val))
 
-            diff_rows = []
-            for param_name, log_v, preset_v in params_to_compare:
-                diff_val = preset_v - log_v
-                diff_str = f"+{diff_val:.2f}" if diff_val > 0 else f"{diff_val:.2f}"
-                if abs(diff_val) < 1e-4:
-                    status_badge = "🟢 Identical"
-                elif abs(diff_val) > 10.0:
-                    status_badge = "🔴 Large Delta"
-                else:
-                    status_badge = "🟡 Moderate Delta"
-
-                diff_rows.append({
-                    "Parameter": param_name,
-                    f"Active BBL Log ({first_log_name})": f"{log_v:.2f}",
-                    f"Selected Preset ({selected_pm['title']})": f"{preset_v:.2f}",
-                    "Difference (Preset - BBL)": diff_str,
-                    "Status": status_badge
-                })
-
-            st.dataframe(pd.DataFrame(diff_rows), width='stretch', key=f"table_preset_diff_{selected_pm['id']}")
+            st.dataframe(
+                numeric_diff_table(
+                    params_to_compare, "Parameter",
+                    f"Active BBL Log ({first_log_name})",
+                    f"Selected Preset ({selected_pm['title']})",
+                    delta_label="Difference (Preset - BBL)",
+                ),
+                width='stretch', key=f"table_preset_diff_{selected_pm['id']}",
+            )
 
             # 5. Preset-to-Preset Direct Comparator (Compare Any 2 Presets)
             st.markdown("---")
@@ -2693,7 +2772,7 @@ with tab_presets:
                     ("Pitch I-Gain", pa.get("i_pitch", 52.0), pb.get("i_pitch", 52.0)),
                     ("Pitch D-Gain", pa["d_pitch"], pb["d_pitch"]),
                     ("Roll P:D Ratio", pa["rpd"], pb["rpd"]),
-                    ("Pitch P:D Ratio", pb["ppd"], pb["ppd"]),
+                    ("Pitch P:D Ratio", pa["ppd"], pb["ppd"]),
                     ("Roll P:I Ratio", pa["rpi"], pb["rpi"]),
                     ("Pitch:Roll P Ratio", pa["prp"], pb["prp"]),
                     ("Gyro Filter Multiplier", pa["gyro"], pb["gyro"]),
@@ -2707,26 +2786,51 @@ with tab_presets:
                         vb = cli_b.get(k, 0.0)
                         p2p_table_data.append((f"CLI: {k}", va, vb))
 
-                p2p_rows = []
-                for p_name, val_a, val_b in p2p_table_data:
-                    diff_val = val_b - val_a
-                    diff_str = f"+{diff_val:.2f}" if diff_val > 0 else f"{diff_val:.2f}"
-                    
-                    if abs(diff_val) < 1e-4:
-                        status_str = "🟢 Identical"
-                    elif abs(diff_val) > 10.0:
-                        status_str = "🔴 Substantial Delta"
-                    else:
-                        status_str = "🟡 Slight Delta"
+                st.dataframe(
+                    numeric_diff_table(
+                        p2p_table_data, "Parameter / Setting",
+                        f"Preset A ({pa['title']})", f"Preset B ({pb['title']})",
+                        delta_label="Delta (B - A)",
+                    ),
+                    width='stretch', key=f"table_p2p_diff_{pa['id']}_{pb['id']}",
+                )
 
-                    p2p_rows.append({
-                        "Parameter / Setting": p_name,
-                        f"Preset A ({pa['title']})": f"{val_a:.2f}",
-                        f"Preset B ({pb['title']})": f"{val_b:.2f}",
-                        "Delta (B - A)": diff_str,
-                        "Status": status_str
-                    })
 
-                st.dataframe(pd.DataFrame(p2p_rows), width='stretch', key=f"table_p2p_diff_{pa['id']}_{pb['id']}")
+# ============================================================================
+# Tab wiring — each fragment renders into its tab; a widget inside one reruns
+# only that fragment, not the whole script.
+# ============================================================================
+with tab_time:
+    _render_time_domain()
 
+with tab_spectral:
+    _render_spectral()
+
+with tab_tuning:
+    snr_slider = st.slider(
+        "Wiener Deconvolution SNR (dB)", 5, 50, 30, key="wiener_snr",
+        help=(
+            "Noise regularization for the setpoint-tracking deconvolution that "
+            "estimates the step response. Higher = less smoothing: a sharper "
+            "step estimate that also tracks more measurement noise. Lower = "
+            "heavier smoothing: cleaner curve, softened edges."
+        ),
+    )
+    _sub_step, _sub_sim = st.tabs(["Log Analysis", "Simulator"])
+    with _sub_step:
+        _render_log_analysis()
+    with _sub_sim:
+        _render_simulator()
+
+with tab_filter:
+    _render_filter_stack()
+
+with tab_optimizer:
+    _render_filter_optimizer()
+
+with tab_advanced:
+    _render_advanced()
+
+with tab_presets:
+    _render_presets()
 

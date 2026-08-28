@@ -23,3 +23,6 @@ click = ">=8.0.0"
 pydantic = ">=2.13.4,<3"
 msgspec = ">=0.21.1,<0.22"
 matplotlib = ">=3.11.1,<4"
+
+[pypi-dependencies]
+mealpy = ">=3.0.2, <4"

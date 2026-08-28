@@ -242,5 +242,40 @@ class TestPIDCTSRestructuredBackend(unittest.TestCase):
              patch('streamlit.plotly_chart'):
             run_mechanical_health_analysis(motor_signals, throttle, 2000.0, "test_key")
 
+    def test_drone_tuning_optimizer(self):
+        from pidcts.core.optimizer import DroneTuningProblem, run_pid_swarm_optimization, guess_aircraft_class, CLASS_PROFILES
+        
+        # Test class guessing helper
+        self.assertEqual(guess_aircraft_class({"craft_name": "Mobula6 Whoop"}), "MICRO_1S")
+        self.assertEqual(guess_aircraft_class({"hardware": "TP3 Toothpick"}), "TOOTHPICK_3IN")
+        self.assertEqual(guess_aircraft_class({"craft_name": "Chimera7 LR7"}), "CINEMATIC_7IN")
+        self.assertEqual(guess_aircraft_class({"craft_name": "Siccario Cinelifter 10in"}), "CINELIFTER_10IN")
+        self.assertEqual(guess_aircraft_class({"craft_name": "Standard 5in Quad"}), "MIDSIZED_5IN")
+
+        # Test DroneTuningProblem with synthetic plant
+        freqs = np.linspace(0, 1000, 250)
+        w = 2 * np.pi * freqs
+        g_plant = (40.0**2) / (-w**2 + 2j*0.5*40.0*w + 40.0**2 + 1e-6)
+        
+        prob = DroneTuningProblem(g_plant=g_plant, freqs=freqs, selected_class="MIDSIZED_5IN", log_to="None")
+        fitness_nom = prob.obj_func(np.array([45.0, 70.0, 35.0]))
+        self.assertTrue(fitness_nom >= 0.0)
+
+        # Run quick swarm optimization solve
+        res = run_pid_swarm_optimization(
+            g_plant=g_plant,
+            freqs=freqs,
+            selected_class="MIDSIZED_5IN",
+            algorithm_name="Whale Optimization (WOA)",
+            epoch=3,
+            pop_size=5
+        )
+        self.assertIn("P", res)
+        self.assertIn("I", res)
+        self.assertIn("D", res)
+        self.assertIn("fitness", res)
+        self.assertTrue(res["P"] >= CLASS_PROFILES["MIDSIZED_5IN"]["p_bounds"][0])
+        self.assertTrue(res["P"] <= CLASS_PROFILES["MIDSIZED_5IN"]["p_bounds"][1])
+
 if __name__ == "__main__":
     unittest.main()
