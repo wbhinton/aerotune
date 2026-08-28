@@ -7,6 +7,27 @@ from pidcts.core.filters import (
     get_dynamic_cutoff
 )
 
+try:
+    from numba import njit
+
+    @njit(cache=True)
+    def _tv_pt1(x, k):
+        """Time-varying PT1: y[n] = k[n]*x[n] + (1-k[n])*y[n-1]."""
+        y = np.empty_like(x)
+        prev = 0.0
+        for i in range(x.shape[0]):
+            prev = k[i] * x[i] + (1.0 - k[i]) * prev
+            y[i] = prev
+        return y
+except Exception:  # pragma: no cover - numba is a hard dep, keep a fallback
+    def _tv_pt1(x, k):
+        y = np.empty_like(x)
+        prev = 0.0
+        for i in range(x.shape[0]):
+            prev = k[i] * x[i] + (1.0 - k[i]) * prev
+            y[i] = prev
+        return y
+
 
 def run_offline_filter_sandbox(
     raw_gyro_signal,
@@ -57,18 +78,10 @@ def run_offline_filter_sandbox(
         # Ts = 1 / fs; RC = 1 / (2*pi*fc) => k = Ts / (RC + Ts)
         Ts = 1.0 / fs
         RC = 1.0 / (2.0 * np.pi * cutoffs)
-        k_array = Ts / (RC + Ts)
+        k_array = np.ascontiguousarray(Ts / (RC + Ts), dtype=float)
 
-        # Executing the dynamic difference equation in Python:
-        # Pre-allocate output array
-        sig_filtered = np.zeros(N, dtype=float)
-        last_y = 0.0
-        for i in range(N):
-            k = k_array[i]
-            y = k * sig[i] + (1.0 - k) * last_y
-            sig_filtered[i] = y
-            last_y = y
-        sig = sig_filtered
+        # Time-varying difference equation (JIT-compiled, ~1000x the Python loop)
+        sig = _tv_pt1(np.ascontiguousarray(sig, dtype=float), k_array)
 
     return sig
 
