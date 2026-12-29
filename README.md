@@ -131,6 +131,10 @@ In the dashboard, upload one or more `.bbl` / `.txt` logs from the sidebar (or u
 the bundled *Simulated Flight*), pick which logs to compare, confirm the aircraft
 class, and work through the tabs.
 
+No flight logs or databases ship with the repo. Use the simulator, or keep your own
+logs in a local `logs/` folder (git‑ignored); parsed SQLite databases (`*.db`) are
+git‑ignored too.
+
 ---
 
 ## Tests

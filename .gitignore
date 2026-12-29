@@ -25,3 +25,14 @@ __pycache__/
 *.pyo
 *.nbc
 *.nbi
+
+# Local data and working files (kept on disk, not published)
+logs/
+notes/
+presets_persistent.db
+
+# AI-assistant and agent tool settings
+.claude/
+.gemini/
+.rp1/
+opencode.json
